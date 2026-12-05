@@ -2,6 +2,27 @@
 
 All notable changes, version milestones, security fixes, and performance enhancements across Bayzip are documented in this file.
 
+## [v3.0.4] - 2026-12-05
+### Phase 3 Release — Backend Compression, Inspection, Shell & Registry Hardening
+
+- **Shared Path, Staging & Compression Correctness (`HIGH-10`, `HIGH-11`, `HIGH-12`, `MED-01`, `MED-08`, `MED-10`, `MED-11`, `LOW-4`)**:
+  - Added `archive_base_and_rel`, `lossy_file_name`, and `MAX_WALK_DEPTH` (`64`) in `inspector/mod.rs` and `compressor/utils.rs` so drive-root compression (`D:\`) produces clean relative archive entries across `.bay`, `.bayg`, `.zip`, `.7z`, `.tar`, and `inspector/staged.rs`.
+  - Added cached `OutputArtifactFilter`, unique `{base}.{pid}.{seq}.baytmp` temp paths (`make_unique_temp_path`), and `symlink_metadata`-guarded `is_precompressed_file` before sorting with `sort_by_cached_key`.
+  - Added strict format & filename validation (`normalize_compress_format`, `sanitize_archive_base_name`) blocking traversal, separators, trailing dots/spaces, illegal filesystem chars, and DOS device names.
+  - Added `ErrorTrackingWriter` around `brotli::CompressorWriter` so finalized write/flush errors cannot be dropped, unconditionally flushed `write_bay_toc_trailer`, lowered the ZIP64 threshold to `ZIP64_LARGE_FILE_THRESHOLD` (`0xF000_0000`), and propagated all swallowed directory/entry/flush errors across `zip.rs`, `sevenz.rs`, and `tar.rs` plus headless cancellation & depth errors.
+- **Archive Inspection, `bsdtar` Hardening & OS Icon Safety (`HIGH-09`, `HIGH-13`, `MED-02`, `MED-09`)**:
+  - Rewrote `check_rar5_encrypted` in `inspector/format.rs` to seek past `data_size` payloads and inspect RAR5 Extra Area `FHEXTRA_CRYPT (0x01)` records, and updated `.7z` encryption detection to scan past directories and 0-byte entries to the first non-empty file.
+  - Hardened `inspector/rar.rs` with `escape_bsdtar_glob`, `LC_ALL=C`/`LANG=C`, `Stdio::null()`, bounded stdout streaming (`MAX_LIST_STDOUT_BYTES = 64 MB`, `MAX_LIST_ENTRIES = 250,000`), strict exit status checks on previews, and locale/hostname-safe `parse_bsdtar_verbose_line`.
+  - Aligned `inspector/staged.rs` with symlink skipping and a `250,000`-entry cap, and hardened `inspector/icon.rs` with bounded `ICON_CACHE` (`512` entries), `ComGuard`/`IconGuard`/`GdiObjectGuard`/`DcGuard` RAII cleanup, and checked pixel buffer arithmetic.
+- **Windows Shell Extension, Registry, CLI & Tauri Security (`HIGH-07`, `MED-03`, `MED-05`, `MED-06`, `MED-07`, `LOW-1`, `LOW-3`)**:
+  - Serialized shell registration under `REGISTRY_SYNC_MUTEX`, removed `std::env::temp_dir()` staging fallback in favor of `LOCALAPPDATA`, added `deploy_file_replacing_locked` for locked DLL/EXE upgrades, switched Windows 11 detection to native `ntdll!RtlGetVersion`, dynamically rendered `AppxManifest.xml` version/arch, checked `reg.exe`/`Add-AppxPackage` (`-ErrorAction Stop`) exit statuses before writing `registration_stamp.txt`, quoted `DefaultIcon`, and added `.tbz2`/`.txz`/`.tzst`/`.bayg` and `--` CLI parity in `registry.rs`.
+  - Updated `bayzip_shell/src/lib.rs` to check archive extensions before `is_dir()` in `is_supported_archive_path`, hide verbs cleanly on empty/virtual shell items, pass `--` and propagate `Command::spawn()` errors in `Invoke`, and make `IEnumExplorerCommand::Next`/`Skip` atomic via `try_update` returning `S_FALSE` when fewer than `celt` items remain.
+  - Updated `lib.rs` & `main.rs` to read `std::env::args_os()`, honor `--` end-of-options markers, and exit `1` on headless CLI errors; hardened `tauri.conf.json` CSP and split `capabilities/` into per-window least-privilege policies (`default.json`, `settings.json`, `progress.json`, `mini-extract.json`).
+
+### Verification
+- Verified **122/122 automated workspace unit tests passing** (`119` in `bayzip_lib` + `3` in `bayzip_shell`, adding **19 new tests #104–#122**).
+- Verified `cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings` (`0` lint warnings/errors), `npm run build` (`tsc && vite build`), and `npx tsc --noEmit` (`0` errors).
+
 ## [v3.0.3] - 2026-11-25
 ### Phase 2 Release — Legacy `.bay`/`.bayg` Purge & Crypto v4 (`Argon2id` + `AES-256-GCM`)
 

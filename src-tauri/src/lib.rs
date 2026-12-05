@@ -93,9 +93,20 @@ where
 {
     let mut action = None;
     let mut paths = Vec::new();
+    let mut after_double_dash = false;
 
     for arg in args {
         let clean = arg.as_ref().trim_matches('\"').to_string();
+        if !after_double_dash && clean == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if after_double_dash {
+            if !clean.is_empty() {
+                paths.push(clean);
+            }
+            continue;
+        }
         if clean == "--gui-compress" {
             action = Some("compress".to_string());
         } else if clean == "--gui-extract" {
@@ -119,15 +130,21 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    args.into_iter().any(|a| {
+    for a in args {
         let clean = a.as_ref().trim_matches('\"');
-        clean == "--extract-here" || clean == "--extract-to-folder" || clean == "--mini-extract"
-    })
+        if clean == "--" {
+            break;
+        }
+        if clean == "--extract-here" || clean == "--extract-to-folder" || clean == "--mini-extract" {
+            return true;
+        }
+    }
+    false
 }
 
 #[tauri::command]
 fn get_cli_args() -> StartupCommand {
-    parse_cli_args_from(std::env::args().skip(1))
+    parse_cli_args_from(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
@@ -425,7 +442,11 @@ async fn get_file_icons(extensions: Vec<String>) -> Result<std::collections::Has
 pub fn run() {
     #[cfg(not(test))]
     {
-        let is_mini_extract = is_mini_extract_invocation(std::env::args().skip(1));
+        let is_mini_extract = is_mini_extract_invocation(
+            std::env::args_os()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned()),
+        );
 
         #[cfg(target_os = "windows")]
         if !is_mini_extract {
@@ -562,6 +583,14 @@ mod tests {
         assert!(is_mini_extract_invocation(["--mini-extract", "test.7z"]));
         assert!(!is_mini_extract_invocation(["--gui-compress", "folder"]));
         assert!(!is_mini_extract_invocation(["--gui-extract", "test.bay"]));
+        assert!(!is_mini_extract_invocation(["--", "--extract-here"]));
         assert!(!is_mini_extract_invocation::<[&str; 0], &str>([]));
+    }
+
+    #[test]
+    fn test_parse_cli_args_double_dash_preserves_flag_like_filenames() {
+        let cmd = parse_cli_args_from(["--gui-extract", "--", "--weird.zip", "--extract-here"]);
+        assert_eq!(cmd.action.as_deref(), Some("extract"));
+        assert_eq!(cmd.paths, vec!["--weird.zip", "--extract-here"]);
     }
 }

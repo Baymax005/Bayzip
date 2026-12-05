@@ -126,18 +126,16 @@ fn get_selected_paths(psiitemarray: Option<&IShellItemArray>) -> Vec<String> {
 /// Returns true when the given path points to a supported archive file (never a directory).
 pub fn is_supported_archive_path(p: &str) -> bool {
     let path = std::path::Path::new(p);
-    if path.is_dir() {
-        return false;
-    }
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
-        .to_lowercase();
-    matches!(
+        .to_ascii_lowercase();
+    let matches_ext = matches!(
         ext.as_str(),
-        "bay" | "bayg" | "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "tbz2" | "bz2" | "txz" | "xz" | "zst" | "iso" | "cab"
-    )
+        "bay" | "bayg" | "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "tbz2" | "bz2" | "txz" | "xz" | "tzst" | "zst" | "iso" | "cab"
+    );
+    matches_ext && !path.is_dir()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,14 +218,16 @@ impl IExplorerCommand_Impl for BayzipExplorerCommand_Impl {
         _foktousetickedstate: BOOL,
     ) -> windows::core::Result<u32> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let paths = get_selected_paths(psiitemarray);
             if matches!(
                 self.action,
                 CommandAction::ExtractHere | CommandAction::ExtractToSubfolder
             ) {
-                let paths = get_selected_paths(psiitemarray);
-                if !paths.is_empty() && !paths.iter().all(|p| is_supported_archive_path(p)) {
+                if paths.is_empty() || !paths.iter().all(|p| is_supported_archive_path(p)) {
                     return Ok(ECS_HIDDEN.0 as u32);
                 }
+            } else if psiitemarray.is_some() && paths.is_empty() {
+                return Ok(ECS_HIDDEN.0 as u32);
             }
             Ok(ECS_ENABLED.0 as u32)
         }))
@@ -257,6 +257,7 @@ impl IExplorerCommand_Impl for BayzipExplorerCommand_Impl {
                     } else {
                         cmd.arg("--gui-compress");
                     }
+                    cmd.arg("--");
                     for p in &paths {
                         cmd.arg(p);
                     }
@@ -264,6 +265,7 @@ impl IExplorerCommand_Impl for BayzipExplorerCommand_Impl {
                 CommandAction::CompressGamer => {
                     cmd.arg("--quick-compress");
                     cmd.arg(".bayg");
+                    cmd.arg("--");
                     for p in &paths {
                         cmd.arg(p);
                     }
@@ -271,18 +273,21 @@ impl IExplorerCommand_Impl for BayzipExplorerCommand_Impl {
                 CommandAction::CompressBay => {
                     cmd.arg("--quick-compress");
                     cmd.arg(".bay");
+                    cmd.arg("--");
                     for p in &paths {
                         cmd.arg(p);
                     }
                 }
                 CommandAction::ExtractToSubfolder => {
                     cmd.arg("--extract-to-folder");
+                    cmd.arg("--");
                     for p in &paths {
                         cmd.arg(p);
                     }
                 }
                 CommandAction::ExtractHere => {
                     cmd.arg("--extract-here");
+                    cmd.arg("--");
                     for p in &paths {
                         cmd.arg(p);
                     }
@@ -295,8 +300,9 @@ impl IExplorerCommand_Impl for BayzipExplorerCommand_Impl {
                 cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
             }
 
-            let _ = cmd.spawn();
-            Ok(())
+            cmd.spawn()
+                .map(|_| ())
+                .map_err(|_| windows::core::Error::from_hresult(E_FAIL))
         }))
         .unwrap_or_else(|_| Err(windows::core::Error::from_hresult(E_FAIL)))
     }
@@ -371,17 +377,26 @@ impl IEnumExplorerCommand_Impl for BayzipEnumExplorerCommand_Impl {
                 unsafe { *pcfetched = 0 };
             }
 
-            let mut fetched = 0u32;
-            let mut idx = self.index.load(Ordering::SeqCst);
+            let total = self.commands.len();
+            let start = self
+                .index
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                    if cur >= total || celt == 0 {
+                        None
+                    } else {
+                        Some(cur.saturating_add(celt as usize).min(total))
+                    }
+                })
+                .unwrap_or_else(|cur| cur);
+            let end = start.saturating_add(celt as usize).min(total);
+            let fetched = (end - start) as u32;
 
             // F-01 Fix: Use std::ptr::write to initialize raw memory without dropping
             // uninitialized content, preventing 0xC0000005 access violation in explorer.exe.
-            while fetched < celt && idx < self.commands.len() {
+            for (slot, cmd_idx) in (start..end).enumerate() {
                 unsafe {
-                    std::ptr::write(ppelem.add(fetched as usize), Some(self.commands[idx].clone()));
+                    std::ptr::write(ppelem.add(slot), Some(self.commands[cmd_idx].clone()));
                 }
-                fetched += 1;
-                idx += 1;
             }
 
             // Explicitly initialize any remaining requested slots to None
@@ -390,8 +405,6 @@ impl IEnumExplorerCommand_Impl for BayzipEnumExplorerCommand_Impl {
                     std::ptr::write(ppelem.add(i), None);
                 }
             }
-
-            self.index.store(idx, Ordering::SeqCst);
 
             if !pcfetched.is_null() {
                 unsafe { *pcfetched = fetched };
@@ -408,10 +421,24 @@ impl IEnumExplorerCommand_Impl for BayzipEnumExplorerCommand_Impl {
 
     fn Skip(&self, celt: u32) -> windows::core::Result<()> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let current = self.index.load(Ordering::SeqCst);
-            let next = (current + celt as usize).min(self.commands.len());
-            self.index.store(next, Ordering::SeqCst);
-            Ok(())
+            let total = self.commands.len();
+            let start = self
+                .index
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                    if cur >= total || celt == 0 {
+                        None
+                    } else {
+                        Some(cur.saturating_add(celt as usize).min(total))
+                    }
+                })
+                .unwrap_or_else(|cur| cur);
+            let end = start.saturating_add(celt as usize).min(total);
+            let skipped = end - start;
+            if skipped == celt as usize {
+                Ok(())
+            } else {
+                Err(windows::core::Error::from_hresult(S_FALSE))
+            }
         }))
         .unwrap_or_else(|_| Err(windows::core::Error::from_hresult(E_FAIL)))
     }
@@ -559,7 +586,7 @@ mod tests {
 
     #[test]
     fn test_lock_server_saturates_and_never_underflows_object_count() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_counters();
 
         decrement_server_lock();
@@ -582,6 +609,73 @@ mod tests {
         decrement_server_lock();
         assert!(can_unload_module());
 
+        reset_counters();
+    }
+
+    #[test]
+    fn test_is_supported_archive_path_checks_ext_and_rejects_dir() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_shell_paths");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("folder.zip")).unwrap();
+
+        assert!(is_supported_archive_path("D:\\Archives\\pack.bay"));
+        assert!(is_supported_archive_path("D:\\Archives\\pack.bayg"));
+        assert!(is_supported_archive_path("D:\\Archives\\pack.tzst"));
+        assert!(is_supported_archive_path("D:\\Archives\\pack.tbz2"));
+        assert!(!is_supported_archive_path("D:\\Archives\\readme.txt"));
+        assert!(!is_supported_archive_path(&base.join("folder.zip").to_string_lossy()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_enum_skip_and_next_atomicity_and_s_false_contract() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_counters();
+
+        {
+            let cmds: Vec<IExplorerCommand> = vec![
+                BayzipExplorerCommand::new(CommandAction::CompressGamer).into(),
+                BayzipExplorerCommand::new(CommandAction::CompressBay).into(),
+                BayzipExplorerCommand::new(CommandAction::ExtractHere).into(),
+            ];
+            let enumerator: IEnumExplorerCommand = BayzipEnumExplorerCommand::new(cmds).into();
+            let vtbl = enumerator.vtable();
+
+            // Skip 2 items cleanly -> S_OK
+            let hr_skip_ok = unsafe { (vtbl.Skip)(enumerator.as_raw(), 2) };
+            assert_eq!(hr_skip_ok, S_OK);
+
+            // Requesting 2 more when only 1 remains -> S_FALSE (fetched == 1)
+            let mut slots: [Option<IExplorerCommand>; 2] = [None, None];
+            let mut fetched = 0u32;
+            let hr = unsafe { enumerator.Next(&mut slots, Some(&mut fetched)) };
+            assert_eq!(hr, S_FALSE);
+            assert_eq!(fetched, 1);
+            assert!(slots[0].is_some());
+            assert!(slots[1].is_none());
+
+            // Skipping at EOF returns S_FALSE
+            let hr_skip_eof = unsafe { (vtbl.Skip)(enumerator.as_raw(), 1) };
+            assert_eq!(hr_skip_eof, S_FALSE);
+
+            // Reset restores cursor; Skip(0) returns S_OK; Skip past end returns S_FALSE
+            assert!(unsafe { enumerator.Reset() }.is_ok());
+            assert_eq!(unsafe { (vtbl.Skip)(enumerator.as_raw(), 0) }, S_OK);
+            assert_eq!(unsafe { (vtbl.Skip)(enumerator.as_raw(), 10) }, S_FALSE);
+
+            // After Skip(10), cursor is at end (len = 3), Reset restores to 0
+            assert!(unsafe { enumerator.Reset() }.is_ok());
+            let mut one: [Option<IExplorerCommand>; 1] = [None];
+            let mut fetched1 = 0u32;
+            assert_eq!(unsafe { enumerator.Next(&mut one, Some(&mut fetched1)) }, S_OK);
+            assert_eq!(fetched1, 1);
+        }
+
+        assert!(can_unload_module());
         reset_counters();
     }
 }

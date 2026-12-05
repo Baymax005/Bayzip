@@ -1,8 +1,46 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::LazyLock;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{LazyLock, Mutex};
 
-static ICON_CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+pub const MAX_ICON_CACHE_ENTRIES: usize = 512;
+
+struct BoundedIconCache {
+    map: HashMap<String, String>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl BoundedIconCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(cap.min(64)),
+            order: VecDeque::with_capacity(cap.min(64)),
+            cap: cap.max(1),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&String> {
+        self.map.get(key)
+    }
+
+    fn insert(&mut self, key: String, val: String) {
+        if let Some(existing) = self.map.get_mut(&key) {
+            *existing = val;
+            return;
+        }
+        while self.map.len() >= self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                self.map.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+}
+
+static ICON_CACHE: LazyLock<Mutex<BoundedIconCache>> =
+    LazyLock::new(|| Mutex::new(BoundedIconCache::new(MAX_ICON_CACHE_ENTRIES)));
 
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFFFFFFu32;
@@ -46,8 +84,13 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba_pixels: &[u8]) -> Vec<u8
     ihdr_data.push(0); // interlace
     write_png_chunk(&mut png, b"IHDR", &ihdr_data);
 
-    let row_len = (width * 4) as usize;
-    let mut raw_scanlines = Vec::with_capacity((1 + row_len) * height as usize);
+    let Some(row_len) = (width as usize).checked_mul(4) else {
+        return Vec::new();
+    };
+    let Some(scanline_bytes) = row_len.checked_add(1).and_then(|r| r.checked_mul(height as usize)) else {
+        return Vec::new();
+    };
+    let mut raw_scanlines = Vec::with_capacity(scanline_bytes);
     for y in 0..height as usize {
         raw_scanlines.push(0); // filter type 0: None
         let start = y * row_len;
@@ -68,6 +111,10 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba_pixels: &[u8]) -> Vec<u8
 #[cfg(windows)]
 pub fn extract_windows_icon_base64(extension_or_name: &str) -> Option<String> {
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
     use windows::Win32::UI::Shell::{
         SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES,
     };
@@ -77,8 +124,65 @@ pub fn extract_windows_icon_base64(extension_or_name: &str) -> Option<String> {
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW,
         BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
     };
+    use windows::Win32::UI::WindowsAndMessaging::HICON;
     use base64::engine::general_purpose::STANDARD as BASE64;
     use base64::Engine;
+
+    struct ComGuard {
+        should_uninit: bool,
+    }
+    impl ComGuard {
+        unsafe fn init() -> Option<Self> {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            if hr == S_OK || hr == S_FALSE {
+                Some(Self { should_uninit: true })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Some(Self { should_uninit: false })
+            } else {
+                None
+            }
+        }
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct IconGuard(HICON);
+    impl Drop for IconGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DestroyIcon(self.0);
+                }
+            }
+        }
+    }
+
+    struct GdiObjectGuard(HGDIOBJ);
+    impl Drop for GdiObjectGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteObject(self.0);
+                }
+            }
+        }
+    }
+
+    struct DcGuard(HDC);
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+    }
 
     let clean = extension_or_name.trim().trim_start_matches('.');
     if clean.is_empty() {
@@ -89,6 +193,8 @@ pub fn extract_windows_icon_base64(extension_or_name: &str) -> Option<String> {
     let wide: Vec<u16> = fake_path.encode_utf16().chain(std::iter::once(0)).collect();
 
     unsafe {
+        let _com_guard = ComGuard::init()?;
+
         let mut shfi = SHFILEINFOW::default();
         let flags = SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES;
         let res = SHGetFileInfoW(
@@ -102,22 +208,17 @@ pub fn extract_windows_icon_base64(extension_or_name: &str) -> Option<String> {
         if res == 0 || shfi.hIcon.is_invalid() {
             return None;
         }
+        let _icon_guard = IconGuard(shfi.hIcon);
 
-        let hicon = shfi.hIcon;
         let mut icon_info = std::mem::zeroed();
-        if GetIconInfo(hicon, &mut icon_info).is_err() {
-            let _ = DestroyIcon(hicon);
+        if GetIconInfo(shfi.hIcon, &mut icon_info).is_err() {
             return None;
         }
+        let _color_guard = GdiObjectGuard(HGDIOBJ(icon_info.hbmColor.0));
+        let _mask_guard = GdiObjectGuard(HGDIOBJ(icon_info.hbmMask.0));
 
         let hbm_color = icon_info.hbmColor;
-        let hbm_mask = icon_info.hbmMask;
-
         if hbm_color.is_invalid() {
-            if !hbm_mask.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
-            }
-            let _ = DestroyIcon(hicon);
             return None;
         }
 
@@ -128,24 +229,30 @@ pub fn extract_windows_icon_base64(extension_or_name: &str) -> Option<String> {
             Some(&mut bm as *mut _ as *mut _),
         );
 
-        if get_obj_res == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
-            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
-            if !hbm_mask.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
-            }
-            let _ = DestroyIcon(hicon);
+        if get_obj_res == 0
+            || bm.bmWidth <= 0
+            || bm.bmHeight <= 0
+            || bm.bmWidth > 1024
+            || bm.bmHeight > 1024
+        {
             return None;
         }
 
-        let width = bm.bmWidth;
-        let height = bm.bmHeight;
+        let width = bm.bmWidth as usize;
+        let height = bm.bmHeight as usize;
+        let byte_len = width.checked_mul(height)?.checked_mul(4)?;
 
         let hdc = CreateCompatibleDC(HDC::default());
+        if hdc.is_invalid() {
+            return None;
+        }
+        let _dc_guard = DcGuard(hdc);
+
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height, // negative for top-down
+                biWidth: bm.bmWidth,
+                biHeight: -bm.bmHeight, // negative for top-down
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -154,23 +261,16 @@ pub fn extract_windows_icon_base64(extension_or_name: &str) -> Option<String> {
             ..Default::default()
         };
 
-        let mut bgra_pixels = vec![0u8; (width * height * 4) as usize];
+        let mut bgra_pixels = vec![0u8; byte_len];
         let lines = GetDIBits(
             hdc,
             hbm_color,
             0,
-            height as u32,
+            bm.bmHeight as u32,
             Some(bgra_pixels.as_mut_ptr() as *mut _),
             &mut bmi,
             DIB_RGB_COLORS,
         );
-
-        let _ = DeleteDC(hdc);
-        let _ = DeleteObject(HGDIOBJ(hbm_color.0));
-        if !hbm_mask.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
-        }
-        let _ = DestroyIcon(hicon);
 
         if lines == 0 {
             return None;
@@ -200,7 +300,10 @@ pub fn extract_windows_icon_base64(extension_or_name: &str) -> Option<String> {
             }
         }
 
-        let png_bytes = encode_rgba_to_png(width as u32, height as u32, &rgba_pixels);
+        let png_bytes = encode_rgba_to_png(bm.bmWidth as u32, bm.bmHeight as u32, &rgba_pixels);
+        if png_bytes.is_empty() {
+            return None;
+        }
         let b64 = BASE64.encode(&png_bytes);
         Some(format!("data:image/png;base64,{}", b64))
     }
@@ -242,4 +345,30 @@ pub fn get_cached_icons_batch(exts: Vec<String>) -> HashMap<String, String> {
         }
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bounded_icon_cache_eviction_cap() {
+        let mut cache = BoundedIconCache::new(MAX_ICON_CACHE_ENTRIES);
+        for i in 0..(MAX_ICON_CACHE_ENTRIES + 50) {
+            cache.insert(format!("ext{}", i), format!("val{}", i));
+        }
+        assert_eq!(cache.map.len(), MAX_ICON_CACHE_ENTRIES);
+        assert!(cache.get("ext0").is_none());
+        assert_eq!(
+            cache.get(&format!("ext{}", MAX_ICON_CACHE_ENTRIES + 49)).map(String::as_str),
+            Some(&*format!("val{}", MAX_ICON_CACHE_ENTRIES + 49))
+        );
+    }
+
+    #[test]
+    fn test_encode_rgba_to_png_overflow_guard() {
+        assert!(encode_rgba_to_png(u32::MAX, u32::MAX, &[]).is_empty());
+        let valid = encode_rgba_to_png(1, 1, &[255, 0, 0, 255]);
+        assert!(valid.starts_with(&[0x89, b'P', b'N', b'G']));
+    }
 }

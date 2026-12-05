@@ -32,6 +32,8 @@ use crate::inspector::archive_stem_name;
 
 thread_local! {
     static CURRENT_COMPRESSION_TOKEN: RefCell<Option<TaskCancelToken>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static IN_COMPRESSION_CANCEL_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 static ACTIVE_COMPRESSION_TOKEN: Mutex<Vec<TaskCancelToken>> = Mutex::new(Vec::new());
@@ -46,8 +48,15 @@ impl CompressionTaskGuard {
         CURRENT_COMPRESSION_TOKEN.with(|cell| {
             *cell.borrow_mut() = Some(token.clone());
         });
+        #[cfg(not(test))]
         if let Ok(mut lock) = ACTIVE_COMPRESSION_TOKEN.lock() {
             lock.push(token.clone());
+        }
+        #[cfg(test)]
+        if IN_COMPRESSION_CANCEL_TEST.with(|c| c.get()) {
+            if let Ok(mut lock) = ACTIVE_COMPRESSION_TOKEN.lock() {
+                lock.push(token.clone());
+            }
         }
         Self { token }
     }
@@ -228,6 +237,59 @@ pub fn get_io_buffers(slider_value: i32) -> (usize, usize) {
     }
 }
 
+const DOS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CONIN$", "CONOUT$", "CLOCK$", "CONFIG$",
+];
+
+/// Normalizes supported archive format strings to `(canonical_name, canonical_extension)`.
+pub fn normalize_compress_format(format: &str) -> Result<(&'static str, &'static str), String> {
+    let clean = format.trim().trim_start_matches('.').to_ascii_lowercase();
+    match clean.as_str() {
+        "bay" => Ok(("bay", ".bay")),
+        "bayg" | "gamer" => Ok(("bayg", ".bayg")),
+        "zip" => Ok(("zip", ".zip")),
+        "7z" => Ok(("7z", ".7z")),
+        "tar" => Ok(("tar", ".tar")),
+        _ => Err(format!("Unsupported archive format: '{}'", format)),
+    }
+}
+
+/// Validates and sanitizes an archive base filename (blocking path separators, traversal,
+/// control/invalid NTFS characters, trailing dots/spaces, and Windows reserved device names).
+pub fn sanitize_archive_base_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("Invalid archive name: name cannot be empty, '.', or '..'".into());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("Invalid archive name: path separators are not allowed".into());
+    }
+    if trimmed.ends_with('.') || trimmed.ends_with(' ') {
+        return Err("Invalid archive name: trailing dots or spaces are not allowed".into());
+    }
+    const INVALID_CHARS: &[char] = &[':', '\0', '<', '>', '"', '|', '?', '*'];
+    if trimmed
+        .chars()
+        .any(|c| INVALID_CHARS.contains(&c) || (c as u32) < 32)
+    {
+        return Err("Invalid archive name: contains illegal filesystem characters".into());
+    }
+    let stem = trimmed.split('.').next().unwrap_or("").trim();
+    if DOS_RESERVED_NAMES
+        .iter()
+        .any(|&r| stem.eq_ignore_ascii_case(r))
+    {
+        return Err(format!(
+            "Invalid archive name: '{}' is a Windows reserved device name",
+            trimmed
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Returns true if the requested format or preset corresponds to Gamer Preset (.bayg).
 pub fn is_gamer_preset(format: &str) -> bool {
     let clean = format.trim_start_matches('.').to_lowercase();
@@ -299,19 +361,14 @@ pub fn headless_quick_compress_targets(format: &str, targets: &[&str]) -> Result
             .to_string()
     };
 
-    let ext = if format.starts_with('.') {
-        format.to_string()
-    } else {
-        format!(".{}", format)
-    };
+    let (fmt_clean, ext) = normalize_compress_format(format)?;
     let output_path = parent.join(format!("{}{}", stem, ext));
 
-    let fmt_clean = format.trim_start_matches('.').to_lowercase();
-    match fmt_clean.as_str() {
+    match fmt_clean {
         "zip" => headless_quick_compress_zip_items(&valid_paths, &output_path)?,
         "7z" => headless_quick_compress_7z_items(&valid_paths, &output_path)?,
         "tar" => headless_quick_compress_tar_items(&valid_paths, &output_path)?,
-        s if is_gamer_preset(s) => headless_quick_compress_bay_items(&valid_paths, &output_path, true)?,
+        "bayg" => headless_quick_compress_bay_items(&valid_paths, &output_path, true)?,
         _ => headless_quick_compress_bay_items(&valid_paths, &output_path, false)?,
     }
 
@@ -334,13 +391,43 @@ pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<C
         return Err("No files selected to compress".to_string());
     }
 
+    let (fmt_clean, ext) = normalize_compress_format(&payload.format)?;
+    let pwd_ref = payload.password.as_deref();
+    let enc_ref = payload.encryption.as_deref();
+    validate_encryption_support(fmt_clean, pwd_ref, enc_ref)?;
+
     let start_time = Instant::now();
     let first_path = Path::new(&payload.files[0]);
+
+    let fallback_single_stem = || -> String {
+        first_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .and_then(|s| sanitize_archive_base_name(&s).ok())
+            .unwrap_or_else(|| "archive".to_string())
+    };
+
+    let base_name = if let Some(ref name) = payload.custom_name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            sanitize_archive_base_name(trimmed)?
+        } else if payload.files.len() == 1 {
+            fallback_single_stem()
+        } else {
+            "bayzip_archive".to_string()
+        }
+    } else if payload.files.len() == 1 {
+        fallback_single_stem()
+    } else {
+        "bayzip_archive".to_string()
+    };
+
     let parent_dir = if let Some(ref out_dir) = payload.output_dir {
         let trimmed = out_dir.trim();
         if !trimmed.is_empty() {
             let p = Path::new(trimmed);
-            let _ = std::fs::create_dir_all(p);
+            std::fs::create_dir_all(p)
+                .map_err(|e| format!("Failed to create output directory '{}': {}", p.display(), e))?;
             p.to_path_buf()
         } else {
             first_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
@@ -348,31 +435,10 @@ pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<C
     } else {
         first_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
     };
-    
-    let base_name = if let Some(ref name) = payload.custom_name {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            trimmed.to_string()
-        } else if payload.files.len() == 1 {
-            first_path.file_stem().and_then(|s| s.to_str()).unwrap_or("archive").to_string()
-        } else {
-            "bayzip_archive".to_string()
-        }
-    } else if payload.files.len() == 1 {
-        first_path.file_stem().and_then(|s| s.to_str()).unwrap_or("archive").to_string()
-    } else {
-        "bayzip_archive".to_string()
-    };
 
-    let ext = if payload.format.starts_with('.') {
-        payload.format.clone()
-    } else {
-        format!(".{}", payload.format)
-    };
-    
     let archive_name = format!("{}{}", base_name, ext);
     let output_path = parent_dir.join(&archive_name);
-    
+
     let excluded_set: Option<std::collections::HashSet<String>> = payload
         .excluded_paths
         .as_deref()
@@ -383,7 +449,7 @@ pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<C
     let mut total_original: u64 = 0;
     for file_str in &payload.files {
         let p = Path::new(file_str);
-        let parent = p.parent().unwrap_or(p);
+        let (parent, _) = archive_base_and_rel(p);
         let (s, _) = compute_path_size_filtered(p, parent, excluded_ref);
         total_original += s;
     }
@@ -396,13 +462,9 @@ pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<C
         total_bytes: total_original,
     });
 
-    let pwd_ref = payload.password.as_deref();
-    let enc_ref = payload.encryption.as_deref();
-    validate_encryption_support(&payload.format, pwd_ref, enc_ref)?;
-    let fmt_clean = payload.format.trim_start_matches('.').to_lowercase();
     let smart_bypass = payload.smart_bypass.unwrap_or_else(utils::is_smart_bypass_enabled);
     let output_existed_before = output_path.exists();
-    let compress_res = match fmt_clean.as_str() {
+    let compress_res = match fmt_clean {
         "zip" => {
             compress_zip(
                 &payload.files,
@@ -423,7 +485,7 @@ pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<C
         "7z" => {
             compress_7z(&payload.files, &output_path, payload.slider_value, pwd_ref, &app, total_original, excluded_ref)
         },
-        s if is_gamer_preset(s) => {
+        "bayg" => {
             compress_bay(
                 &payload.files,
                 &output_path,
@@ -560,6 +622,15 @@ mod tests {
 
     #[test]
     fn test_compression_task_guard_isolation() {
+        struct CancelTestScope;
+        impl Drop for CancelTestScope {
+            fn drop(&mut self) {
+                IN_COMPRESSION_CANCEL_TEST.with(|c| c.set(false));
+            }
+        }
+        IN_COMPRESSION_CANCEL_TEST.with(|c| c.set(true));
+        let _scope = CancelTestScope;
+
         {
             let guard1 = CompressionTaskGuard::new();
             assert!(!is_compression_cancelled());
@@ -572,5 +643,33 @@ mod tests {
             assert!(!is_compression_cancelled());
             assert!(!guard2.token().is_cancelled());
         }
+    }
+
+    #[test]
+    fn test_normalize_compress_format_and_sanitize_base_name() {
+        assert_eq!(normalize_compress_format("bay").unwrap(), ("bay", ".bay"));
+        assert_eq!(normalize_compress_format(".BAY").unwrap(), ("bay", ".bay"));
+        assert_eq!(normalize_compress_format("bayg").unwrap(), ("bayg", ".bayg"));
+        assert_eq!(normalize_compress_format("gamer").unwrap(), ("bayg", ".bayg"));
+        assert_eq!(normalize_compress_format(".gamer").unwrap(), ("bayg", ".bayg"));
+        assert_eq!(normalize_compress_format("zip").unwrap(), ("zip", ".zip"));
+        assert_eq!(normalize_compress_format(".7z").unwrap(), ("7z", ".7z"));
+        assert_eq!(normalize_compress_format("tar").unwrap(), ("tar", ".tar"));
+        assert!(normalize_compress_format("rar").is_err());
+        assert!(normalize_compress_format("../zip").is_err());
+
+        assert_eq!(sanitize_archive_base_name("  My Archive 2026 ").unwrap(), "My Archive 2026");
+        assert!(sanitize_archive_base_name("").is_err());
+        assert!(sanitize_archive_base_name(".").is_err());
+        assert!(sanitize_archive_base_name("..").is_err());
+        assert!(sanitize_archive_base_name("../evil").is_err());
+        assert!(sanitize_archive_base_name("sub\\a").is_err());
+        assert!(sanitize_archive_base_name("sub/a").is_err());
+        assert!(sanitize_archive_base_name("CON").is_err());
+        assert!(sanitize_archive_base_name("NUL.txt").is_err());
+        assert!(sanitize_archive_base_name("bad*name").is_err());
+        assert!(sanitize_archive_base_name("trailing.").is_err());
+        assert!(sanitize_archive_base_name("trailing .").is_err());
+        assert_eq!(sanitize_archive_base_name("trailing ").unwrap(), "trailing");
     }
 }

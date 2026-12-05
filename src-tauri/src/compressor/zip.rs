@@ -9,7 +9,12 @@ use zip::AesMode;
 use crate::types::CompressProgress;
 use crate::inspector::{safe_atomic_rename, get_optimal_read_slice, get_optimal_write_buffer};
 use super::{is_compression_cancelled, get_io_buffers};
-use super::utils::{is_precompressed_file, is_path_excluded, is_excluded_or_temp_artifact};
+use super::utils::{
+    archive_base_and_rel, is_path_excluded, is_precompressed_file, lossy_file_name,
+    make_unique_temp_path, OutputArtifactFilter, MAX_WALK_DEPTH,
+};
+
+pub const ZIP64_LARGE_FILE_THRESHOLD: u64 = 0xF000_0000;
 
 #[allow(clippy::too_many_arguments)]
 pub fn compress_zip(
@@ -32,10 +37,8 @@ pub fn compress_zip(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let temp_output = output_path.with_file_name(format!(
-        "{}.baytmp",
-        output_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| "archive.zip".into())
-    ));
+    let temp_output = make_unique_temp_path(output_path, "archive.zip");
+    let artifact_filter = OutputArtifactFilter::new(Some(output_path), Some(&temp_output));
 
     let res = (|| -> Result<(), String> {
         let (read_buf_size, mut write_buf_size) = get_io_buffers(slider_value);
@@ -79,14 +82,11 @@ pub fn compress_zip(
             return Err("Compression cancelled by user".to_string());
         }
         let p = Path::new(file_str);
-        if is_excluded_or_temp_artifact(p, Some(output_path), Some(&temp_output)) {
+        if artifact_filter.is_excluded(p) {
             continue;
         }
-        let parent_dir = p.parent().unwrap_or(p);
-        let root_rel = p.strip_prefix(parent_dir).unwrap_or(p);
-        let root_str = root_rel.to_string_lossy().replace('\\', "/");
-        let clean_root = root_str.trim_start_matches('/').trim_end_matches('/');
-        if is_path_excluded(clean_root, excluded) {
+        let (parent_dir, clean_root) = archive_base_and_rel(p);
+        if !clean_root.is_empty() && is_path_excluded(&clean_root, excluded) {
             continue;
         }
         
@@ -106,17 +106,18 @@ pub fn compress_zip(
         let options = SimpleFileOptions::default()
             .compression_method(entry_method)
             .compression_level(if entry_method == zip::CompressionMethod::Stored { None } else { Some(deflate_level) })
-            .large_file(file_len >= 0xFFFF_FFFF);
+            .large_file(file_len >= ZIP64_LARGE_FILE_THRESHOLD);
 
         if root_meta.is_file() {
             let slice_size = get_optimal_read_slice(p);
             let mut f = File::open(p).map_err(|e| format!("Failed to open file '{}': {}", p.display(), e))?;
-            let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+            let file_name = lossy_file_name(p)
+                .ok_or_else(|| format!("Invalid empty filename for '{}'", p.display()))?;
             if let Some(pwd) = has_pwd {
-                writer.start_file(file_name, options.with_aes_encryption(aes_mode, pwd))
+                writer.start_file(&file_name, options.with_aes_encryption(aes_mode, pwd))
                     .map_err(|e| format!("Zip start file error: {}", e))?;
             } else {
-                writer.start_file(file_name, options)
+                writer.start_file(&file_name, options)
                     .map_err(|e| format!("Zip start file error: {}", e))?;
             }
             
@@ -143,7 +144,7 @@ pub fn compress_zip(
                             };
                             let _ = app.emit("compress_progress", CompressProgress {
                                 percent: pct,
-                                current_file: file_name.to_string(),
+                                current_file: file_name.clone(),
                                 bytes_processed,
                                 total_bytes: total_original,
                             });
@@ -159,9 +160,11 @@ pub fn compress_zip(
                     .compression_method(method)
                     .large_file(false);
                 if let Some(pwd) = has_pwd {
-                    let _ = writer.add_directory(&dir_name, dir_options.with_aes_encryption(aes_mode, pwd));
+                    writer.add_directory(&dir_name, dir_options.with_aes_encryption(aes_mode, pwd))
+                        .map_err(|e| format!("Zip add directory error: {}", e))?;
                 } else {
-                    let _ = writer.add_directory(&dir_name, dir_options);
+                    writer.add_directory(&dir_name, dir_options)
+                        .map_err(|e| format!("Zip add directory error: {}", e))?;
                 }
             }
 
@@ -182,17 +185,22 @@ pub fn compress_zip(
                 depth: usize,
                 smart_bypass: bool,
                 excluded: Option<&std::collections::HashSet<String>>,
-                output_path: &Path,
-                temp_path: &Path,
+                artifact_filter: &OutputArtifactFilter,
             ) -> Result<(), String> {
-                if depth > 32 { return Ok(()); }
+                if depth > MAX_WALK_DEPTH {
+                    return Err(format!(
+                        "Directory nesting exceeds maximum supported depth ({}) at '{}'",
+                        MAX_WALK_DEPTH,
+                        dir.display()
+                    ));
+                }
                 if let Ok(entries) = std::fs::read_dir(dir) {
                     for entry in entries.flatten() {
                         if is_compression_cancelled() {
                             return Err("Compression cancelled by user".to_string());
                         }
                         let path = entry.path();
-                        if is_excluded_or_temp_artifact(&path, Some(output_path), Some(temp_path)) {
+                        if artifact_filter.is_excluded(&path) {
                             continue;
                         }
                         if let Ok(m) = std::fs::symlink_metadata(&path) {
@@ -204,7 +212,7 @@ pub fn compress_zip(
                             let clean_rel = rel_str.trim_start_matches('/').trim_end_matches('/');
                             if clean_rel.is_empty() || is_path_excluded(clean_rel, excluded) { continue; }
                             
-                            let is_large = m.len() >= 0xFFFF_FFFF;
+                            let is_large = m.len() >= ZIP64_LARGE_FILE_THRESHOLD;
                             let is_precomp = smart_bypass && is_precompressed_file(&path);
                             let entry_method = if is_precomp {
                                 zip::CompressionMethod::Stored
@@ -219,11 +227,13 @@ pub fn compress_zip(
                             if m.is_dir() {
                                 let dir_name = format!("{}/", clean_rel);
                                 if let Some(pwd) = has_pwd {
-                                    let _ = writer.add_directory(&dir_name, options.with_aes_encryption(aes_mode, pwd));
+                                    writer.add_directory(&dir_name, options.with_aes_encryption(aes_mode, pwd))
+                                        .map_err(|e| format!("Zip add directory error: {}", e))?;
                                 } else {
-                                    let _ = writer.add_directory(&dir_name, options);
+                                    writer.add_directory(&dir_name, options)
+                                        .map_err(|e| format!("Zip add directory error: {}", e))?;
                                 }
-                                add_dir_to_zip(&path, base, writer, read_buf, method, deflate_level, has_pwd, aes_mode, bytes_processed, total_original, app, last_emit, depth + 1, smart_bypass, excluded, output_path, temp_path)?;
+                                add_dir_to_zip(&path, base, writer, read_buf, method, deflate_level, has_pwd, aes_mode, bytes_processed, total_original, app, last_emit, depth + 1, smart_bypass, excluded, artifact_filter)?;
                             } else if m.is_file() {
                                 let mut f = match File::open(&path) {
                                     Ok(file) => file,
@@ -275,7 +285,7 @@ pub fn compress_zip(
                 }
                 Ok(())
             }
-            add_dir_to_zip(p, parent_dir, &mut writer, &mut read_buf, method, deflate_level, has_pwd, aes_mode, &mut bytes_processed, total_original, app, &mut last_emit, 0, smart_bypass, excluded, output_path, &temp_output)?;
+            add_dir_to_zip(p, parent_dir, &mut writer, &mut read_buf, method, deflate_level, has_pwd, aes_mode, &mut bytes_processed, total_original, app, &mut last_emit, 0, smart_bypass, excluded, &artifact_filter)?;
         }
     }
 
@@ -309,10 +319,11 @@ pub fn headless_quick_compress_zip(p: &Path, output_path: &Path) -> Result<(), S
 }
 
 pub fn headless_quick_compress_zip_items(paths: &[&Path], output_path: &Path) -> Result<(), String> {
-    let temp_output = output_path.with_file_name(format!(
-        "{}.baytmp",
-        output_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| "archive.zip".into())
-    ));
+    if is_compression_cancelled() {
+        return Err("Compression cancelled by user".to_string());
+    }
+    let temp_output = make_unique_temp_path(output_path, "archive.zip");
+    let artifact_filter = OutputArtifactFilter::new(Some(output_path), Some(&temp_output));
 
     let res = (|| -> Result<(), String> {
         let write_buf_size = get_optimal_write_buffer(&temp_output, 1024 * 1024);
@@ -327,17 +338,25 @@ pub fn headless_quick_compress_zip_items(paths: &[&Path], output_path: &Path) ->
             base: &Path,
             writer: &mut zip::ZipWriter<W>,
             depth: usize,
-            output_path: &Path,
-            temp_path: &Path,
+            artifact_filter: &OutputArtifactFilter,
         ) -> Result<(), String> {
-            if depth > 32 || is_compression_cancelled() { return Ok(()); }
+            if depth > MAX_WALK_DEPTH {
+                return Err(format!(
+                    "Directory nesting exceeds maximum supported depth ({}) at '{}'",
+                    MAX_WALK_DEPTH,
+                    dir.display()
+                ));
+            }
+            if is_compression_cancelled() {
+                return Err("Compression cancelled by user".to_string());
+            }
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     if is_compression_cancelled() {
                         return Err("Compression cancelled by user".to_string());
                     }
                     let path = entry.path();
-                    if is_excluded_or_temp_artifact(&path, Some(output_path), Some(temp_path)) {
+                    if artifact_filter.is_excluded(&path) {
                         continue;
                     }
                     if let Ok(m) = std::fs::symlink_metadata(&path) {
@@ -346,13 +365,18 @@ pub fn headless_quick_compress_zip_items(paths: &[&Path], output_path: &Path) ->
                         }
                         let rel = path.strip_prefix(base).unwrap_or(&path);
                         let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        let clean_rel = rel_str.trim_start_matches('/').trim_end_matches('/');
+                        if clean_rel.is_empty() {
+                            continue;
+                        }
                         if m.is_dir() {
                             let dir_opt = SimpleFileOptions::default()
                                 .compression_method(zip::CompressionMethod::Deflated)
                                 .compression_level(Some(6))
                                 .large_file(false);
-                            let _ = writer.add_directory(format!("{}/", rel_str), dir_opt);
-                            add_dir(&path, base, writer, depth + 1, output_path, temp_path)?;
+                            writer.add_directory(format!("{}/", clean_rel), dir_opt)
+                                .map_err(|e| format!("Zip add directory error: {}", e))?;
+                            add_dir(&path, base, writer, depth + 1, artifact_filter)?;
                         } else if m.is_file() {
                             if let Ok(mut f) = File::open(&path) {
                                 let is_precomp = is_precompressed_file(&path);
@@ -364,8 +388,8 @@ pub fn headless_quick_compress_zip_items(paths: &[&Path], output_path: &Path) ->
                                 let file_opt = SimpleFileOptions::default()
                                     .compression_method(entry_method)
                                     .compression_level(if is_precomp { None } else { Some(6) })
-                                    .large_file(m.len() >= 0xFFFF_FFFF);
-                                writer.start_file(&rel_str, file_opt)
+                                    .large_file(m.len() >= ZIP64_LARGE_FILE_THRESHOLD);
+                                writer.start_file(clean_rel, file_opt)
                                     .map_err(|e| format!("Zip start error: {}", e))?;
                                 std::io::copy(&mut f, writer)
                                     .map_err(|e| format!("Zip write error: {}", e))?;
@@ -381,10 +405,10 @@ pub fn headless_quick_compress_zip_items(paths: &[&Path], output_path: &Path) ->
             if is_compression_cancelled() {
                 return Err("Compression cancelled by user".to_string());
             }
-            if is_excluded_or_temp_artifact(p, Some(output_path), Some(&temp_output)) {
+            if artifact_filter.is_excluded(p) {
                 continue;
             }
-            let parent = p.parent().unwrap_or(p);
+            let (parent, clean_rel) = archive_base_and_rel(p);
             if let Ok(m) = std::fs::symlink_metadata(p) {
                 if m.file_type().is_symlink() {
                     continue;
@@ -392,7 +416,8 @@ pub fn headless_quick_compress_zip_items(paths: &[&Path], output_path: &Path) ->
                 if m.is_file() {
                     if let Ok(mut f) = File::open(p) {
                         let file_len = f.metadata().map(|fm| fm.len()).unwrap_or(m.len());
-                        let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                        let file_name = lossy_file_name(p)
+                            .ok_or_else(|| format!("Invalid empty filename for '{}'", p.display()))?;
                         let is_precomp = is_precompressed_file(p);
                         let entry_method = if is_precomp {
                             zip::CompressionMethod::Stored
@@ -402,24 +427,22 @@ pub fn headless_quick_compress_zip_items(paths: &[&Path], output_path: &Path) ->
                         let file_opt = SimpleFileOptions::default()
                             .compression_method(entry_method)
                             .compression_level(if is_precomp { None } else { Some(6) })
-                            .large_file(file_len >= 0xFFFF_FFFF);
-                        writer.start_file(file_name, file_opt)
+                            .large_file(file_len >= ZIP64_LARGE_FILE_THRESHOLD);
+                        writer.start_file(&file_name, file_opt)
                             .map_err(|e| format!("Zip start error: {}", e))?;
                         std::io::copy(&mut f, &mut writer)
                             .map_err(|e| format!("Zip copy error: {}", e))?;
                     }
                 } else if m.is_dir() {
-                    let rel_name = p.strip_prefix(parent).unwrap_or(p);
-                    let rel_str = rel_name.to_string_lossy().replace('\\', "/");
-                    let clean_rel = rel_str.trim_start_matches('/').to_string();
                     if !clean_rel.is_empty() {
                         let dir_opt = SimpleFileOptions::default()
                             .compression_method(zip::CompressionMethod::Deflated)
                             .compression_level(Some(6))
                             .large_file(false);
-                        let _ = writer.add_directory(format!("{}/", clean_rel), dir_opt);
+                        writer.add_directory(format!("{}/", clean_rel), dir_opt)
+                            .map_err(|e| format!("Zip add directory error: {}", e))?;
                     }
-                    add_dir(p, parent, &mut writer, 0, output_path, &temp_output)?;
+                    add_dir(p, parent, &mut writer, 0, &artifact_filter)?;
                 }
             }
         }
@@ -428,7 +451,9 @@ pub fn headless_quick_compress_zip_items(paths: &[&Path], output_path: &Path) ->
             return Err("Compression cancelled by user".to_string());
         }
 
-        writer.finish().map_err(|e| format!("Failed to finalize zip: {}", e))?;
+        let mut inner = writer.finish().map_err(|e| format!("Failed to finalize zip: {}", e))?;
+        inner.flush().map_err(|e| format!("Failed to flush zip buffer: {}", e))?;
+        drop(inner);
 
         if is_compression_cancelled() {
             return Err("Compression cancelled by user".to_string());
@@ -445,4 +470,15 @@ pub fn headless_quick_compress_zip_items(paths: &[&Path], output_path: &Path) ->
     }
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_zip64_threshold_constant() {
+        assert_eq!(ZIP64_LARGE_FILE_THRESHOLD, 0xF000_0000);
+        const _: () = assert!(ZIP64_LARGE_FILE_THRESHOLD < 0xFFFF_FFFF);
+    }
 }

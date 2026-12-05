@@ -244,6 +244,29 @@ pub fn safe_atomic_rename(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::rename(from, to)
 }
 
+pub const MAX_WALK_DEPTH: usize = 64;
+
+/// Returns `(base_parent, clean_relative_path)` for archiving top-level items.
+/// When `p` is a drive root (e.g. `D:\`, where `p.parent()` is `None`), uses `p` itself
+/// as `base_parent` and returns `""` so nested children serialize as clean relative paths.
+pub fn archive_base_and_rel(p: &Path) -> (&Path, String) {
+    let base = p.parent().unwrap_or(p);
+    let rel = p.strip_prefix(base).unwrap_or(Path::new(""));
+    let clean = rel
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    (base, clean)
+}
+
+/// Lossy non-empty file name helper avoiding collisions on non-UTF-8 paths.
+pub fn lossy_file_name(p: &Path) -> Option<String> {
+    p.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
 /// Securely resolve Windows System32 executables to eliminate PATH hijacking risks (V-SEC-07).
 pub fn get_system32_exe(exe_name: &str) -> PathBuf {
     #[cfg(target_os = "windows")]

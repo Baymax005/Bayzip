@@ -1,7 +1,12 @@
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+pub use crate::inspector::{archive_base_and_rel, lossy_file_name, MAX_WALK_DEPTH};
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub static SMART_BYPASS_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -46,6 +51,14 @@ pub fn is_precompressed_extension(path: &Path) -> bool {
 ///
 /// Only reads 16 bytes — NEVER reads or scans the entire file.
 pub fn is_precompressed_file(path: &Path) -> bool {
+    // Guard against symlinks, named pipes, and directories before touching the file.
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+
     // 1. Instant extension check
     if is_precompressed_extension(path) {
         return true;
@@ -118,6 +131,104 @@ pub fn is_precompressed_file(path: &Path) -> bool {
 
 pub use crate::inspector::is_path_excluded;
 
+/// Generates a unique `.baytmp` sibling path so concurrent runs targeting the same
+/// output path never overwrite or unlink each other's staging file.
+pub fn make_unique_temp_path(output_path: &Path, fallback_name: &str) -> PathBuf {
+    let base = output_path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(std::borrow::Cow::Borrowed(fallback_name));
+    let pid = std::process::id();
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    output_path.with_file_name(format!("{}.{}.{}.baytmp", base, pid, seq))
+}
+
+fn normalize_cmp_path(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    s.strip_prefix("\\\\?\\")
+        .unwrap_or(&s)
+        .to_ascii_lowercase()
+}
+
+fn canonical_or_resolved(p: &Path) -> Option<PathBuf> {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return Some(c);
+    }
+    let name = p.file_name()?;
+    let resolved_parent = match p.parent() {
+        Some(par) if !par.as_os_str().is_empty() => {
+            std::fs::canonicalize(par).unwrap_or_else(|_| par.to_path_buf())
+        }
+        _ => {
+            let cwd = std::env::current_dir().ok()?;
+            std::fs::canonicalize(&cwd).unwrap_or(cwd)
+        }
+    };
+    Some(resolved_parent.join(name))
+}
+
+/// Precomputed filter for skipping `.baytmp`/`.baypart` staging artifacts and the
+/// active `output_path` / `temp_path` without repeating `canonicalize()` syscalls.
+pub struct OutputArtifactFilter {
+    target_names: HashSet<String>,
+    targets: Vec<String>,
+}
+
+impl OutputArtifactFilter {
+    pub fn new(output_path: Option<&Path>, temp_path: Option<&Path>) -> Self {
+        let mut target_names = HashSet::new();
+        let mut targets = Vec::new();
+
+        for t in [output_path, temp_path].into_iter().flatten() {
+            if let Some(name) = t.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) {
+                if !name.is_empty() {
+                    target_names.insert(name);
+                }
+            }
+            let raw = normalize_cmp_path(t);
+            if !raw.is_empty() && !targets.contains(&raw) {
+                targets.push(raw);
+            }
+            if let Some(resolved) = canonical_or_resolved(t) {
+                let norm_res = normalize_cmp_path(&resolved);
+                if !norm_res.is_empty() && !targets.contains(&norm_res) {
+                    targets.push(norm_res);
+                }
+            }
+        }
+
+        Self {
+            target_names,
+            targets,
+        }
+    }
+
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else {
+            return false;
+        };
+        if name.ends_with(".baytmp") || name.ends_with(".baypart") {
+            return true;
+        }
+        if self.targets.is_empty() || !self.target_names.contains(&name) {
+            return false;
+        }
+
+        let norm_raw = normalize_cmp_path(path);
+        if self.targets.iter().any(|t| t == &norm_raw) {
+            return true;
+        }
+        if let Some(resolved) = canonical_or_resolved(path) {
+            let norm_res = normalize_cmp_path(&resolved);
+            if self.targets.iter().any(|t| t == &norm_res) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Returns `true` if `path` is a Bayzip temporary artifact (`.baytmp`, `.baypart`)
 /// or matches `output_path` / `temp_path` to prevent archive self-inclusion.
 pub fn is_excluded_or_temp_artifact(
@@ -125,46 +236,7 @@ pub fn is_excluded_or_temp_artifact(
     output_path: Option<&Path>,
     temp_path: Option<&Path>,
 ) -> bool {
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".baytmp") || lower.ends_with(".baypart") {
-            return true;
-        }
-    }
-
-    let norm_str = |p: &Path| -> String {
-        let s = p.to_string_lossy().replace('/', "\\");
-        s.strip_prefix("\\\\?\\").unwrap_or(&s).to_ascii_lowercase()
-    };
-    let canonical_or_parent = |p: &Path| -> Option<std::path::PathBuf> {
-        if let Ok(c) = std::fs::canonicalize(p) {
-            return Some(c);
-        }
-        let parent = p.parent()?;
-        let name = p.file_name()?;
-        std::fs::canonicalize(parent).ok().map(|cp| cp.join(name))
-    };
-    let matches_target = |candidate: &Path, target: &Path| -> bool {
-        if norm_str(candidate) == norm_str(target) {
-            return true;
-        }
-        if let (Some(cc), Some(ct)) = (canonical_or_parent(candidate), canonical_or_parent(target)) {
-            return norm_str(&cc) == norm_str(&ct);
-        }
-        false
-    };
-
-    if let Some(out) = output_path {
-        if matches_target(path, out) {
-            return true;
-        }
-    }
-    if let Some(tmp) = temp_path {
-        if matches_target(path, tmp) {
-            return true;
-        }
-    }
-    false
+    OutputArtifactFilter::new(output_path, temp_path).is_excluded(path)
 }
 
 pub fn compute_path_size_filtered(
@@ -173,6 +245,9 @@ pub fn compute_path_size_filtered(
     excluded: Option<&std::collections::HashSet<String>>,
 ) -> (u64, bool) {
     if let Ok(meta) = std::fs::symlink_metadata(p) {
+        if meta.file_type().is_symlink() {
+            return (0, false);
+        }
         if meta.is_file() {
             let rel = p.strip_prefix(base_parent).unwrap_or(p);
             let rel_str = rel.to_string_lossy().replace('\\', "/");
@@ -191,7 +266,7 @@ pub fn compute_path_size_filtered(
                 depth: usize,
                 excluded: Option<&std::collections::HashSet<String>>,
             ) {
-                if depth > 32 {
+                if depth > MAX_WALK_DEPTH {
                     return;
                 }
                 if let Ok(entries) = std::fs::read_dir(dir) {
@@ -237,8 +312,8 @@ pub fn compute_path_size_filtered(
 }
 
 pub fn compute_path_size(p: &Path) -> (u64, bool) {
-    let parent = p.parent().unwrap_or(p);
-    compute_path_size_filtered(p, parent, None)
+    let (base, _) = archive_base_and_rel(p);
+    compute_path_size_filtered(p, base, None)
 }
 
 #[cfg(test)]
@@ -269,5 +344,53 @@ mod tests {
         assert!(is_excluded_or_temp_artifact(Path::new("d:/archives/bundle.bay"), Some(out), Some(tmp)));
         assert!(is_excluded_or_temp_artifact(Path::new("D:\\Archives\\bundle.bay.baytmp"), Some(out), Some(tmp)));
         assert!(!is_excluded_or_temp_artifact(Path::new("D:\\Archives\\data.txt"), Some(out), Some(tmp)));
+    }
+
+    #[test]
+    fn test_archive_base_and_rel_drive_root_and_normal_paths() {
+        let (base_root, rel_root) = archive_base_and_rel(Path::new("D:\\"));
+        assert_eq!(base_root, Path::new("D:\\"));
+        assert_eq!(rel_root, "");
+        assert_eq!(
+            Path::new("D:\\sub\\item.txt")
+                .strip_prefix(base_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "sub/item.txt"
+        );
+
+        let (base_file, rel_file) = archive_base_and_rel(Path::new("D:\\Work\\a.txt"));
+        assert_eq!(base_file, Path::new("D:\\Work"));
+        assert_eq!(rel_file, "a.txt");
+
+        let (base_dir, rel_dir) = archive_base_and_rel(Path::new("D:\\Work\\dir"));
+        assert_eq!(base_dir, Path::new("D:\\Work"));
+        assert_eq!(rel_dir, "dir");
+
+        let (base_bare, rel_bare) = archive_base_and_rel(Path::new("a.txt"));
+        assert_eq!(base_bare, Path::new(""));
+        assert_eq!(rel_bare, "a.txt");
+    }
+
+    #[test]
+    fn test_output_artifact_filter_bare_relative_output_self_inclusion() {
+        let cwd = std::env::current_dir().unwrap();
+        let abs_out = cwd.join("out.bay");
+        let filter = OutputArtifactFilter::new(Some(Path::new("out.bay")), None);
+        assert!(filter.is_excluded(&abs_out));
+        assert!(filter.is_excluded(Path::new("out.bay")));
+        assert!(!filter.is_excluded(&cwd.join("other.txt")));
+    }
+
+    #[test]
+    fn test_make_unique_temp_path_distinct_and_baytmp_suffix() {
+        let out = Path::new("D:\\Archives\\bundle.bay");
+        let t1 = make_unique_temp_path(out, "archive.bay");
+        let t2 = make_unique_temp_path(out, "archive.bay");
+        assert_ne!(t1, t2);
+        assert!(t1.to_string_lossy().ends_with(".baytmp"));
+        assert!(t2.to_string_lossy().ends_with(".baytmp"));
+        assert_eq!(t1.parent(), out.parent());
     }
 }

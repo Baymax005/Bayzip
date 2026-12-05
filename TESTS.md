@@ -1,9 +1,9 @@
 # 🧪 Bayzip Automated Test Suite & Quality Report
 
 <p align="center">
-  <img src="https://img.shields.io/badge/tests-103%2F103%20passing-success?style=flat-square&logo=checkmarx&logoColor=white" alt="103/103 Automated Tests Passing" />
+  <img src="https://img.shields.io/badge/tests-122%2F122%20passing-success?style=flat-square&logo=checkmarx&logoColor=white" alt="122/122 Automated Tests Passing" />
   <img src="https://img.shields.io/badge/typecheck-0%20errors-0078D6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 0 Errors" />
-  <img src="https://img.shields.io/badge/duration-10.96s-F59E0B?style=flat-square&logo=speedtest&logoColor=white" alt="Execution Time 10.96s" />
+  <img src="https://img.shields.io/badge/duration-8.59s-F59E0B?style=flat-square&logo=speedtest&logoColor=white" alt="Execution Time 8.59s" />
   <img src="https://img.shields.io/badge/coverage-100%25%20Passing-10B981?style=flat-square&logo=shield&logoColor=white" alt="100% Passing" />
   <img src="https://img.shields.io/badge/audit-60%2F60%20verified-8B5CF6?style=flat-square&logo=target&logoColor=white" alt="60/60 Audit Findings Verified" />
 </p>
@@ -24,7 +24,7 @@ Bayzip enforces strict automated regression and security testing across all cont
 
 ---
 
-## 📊 Automated Test Matrix (103 Unit Tests)
+## 📊 Automated Test Matrix (122 Unit Tests)
 
 | # | Test Module | Test Name | Purpose & Security Verification | Status |
 |---|---|---|---|:---:|
@@ -131,6 +131,25 @@ Bayzip enforces strict automated regression and security testing across all cont
 | 101 | `types` | `test_compress_payload_debug_redacts_password` | Verifies `CompressPayload` `Debug` output redacts plaintext passwords as `[REDACTED]` (`MED-04`). | `PASSED` |
 | 102 | `inspector::bay` | `test_read_bay_trailer_rejects_bayetoc_v4_on_non_encrypted_header` | Verifies `BAYETOC\x04` trailers on non-`BAYENC\x04\x00` headers are rejected before decryption (`HIGH-02`). | `PASSED` |
 | 103 | `inspector::format` | `test_detect_archive_type_exact_bay_headers_no_lz4_zst_collision` | Verifies exact 8-byte `.bay` magic detection eliminates raw `.lz4`/`.zst` and legacy header collisions. | `PASSED` |
+| 104 | `compressor::utils` | `test_archive_base_and_rel_drive_root_and_normal_paths` | Verifies drive-root (`D:\`), file, directory, and bare filename base/relative path splitting (`HIGH-11`). | `PASSED` |
+| 105 | `compressor::utils` | `test_output_artifact_filter_bare_relative_output_self_inclusion` | Verifies cached `OutputArtifactFilter` detects bare relative output archive targets without self-inclusion (`MED-10`). | `PASSED` |
+| 106 | `compressor::utils` | `test_make_unique_temp_path_distinct_and_baytmp_suffix` | Verifies unique `.baytmp` temporary staging path generation across calls (`MED-11`). | `PASSED` |
+| 107 | `compressor` | `test_normalize_compress_format_and_sanitize_base_name` | Verifies canonical format normalization and archive name sanitization against traversal, reserved names, and illegal chars (`MED-01`). | `PASSED` |
+| 108 | `compressor::bay` | `test_brotli_error_tracking_writer_propagates_finalize_error` | Verifies `ErrorTrackingWriter` surfaces finalization write/flush errors swallowed by `brotli::CompressorWriter::into_inner()` (`HIGH-12`). | `PASSED` |
+| 109 | `compressor::zip` | `test_zip64_threshold_constant` | Verifies ZIP64 `large_file` threshold (`0xF000_0000`) activates safely below 4 GiB (`MED-08`). | `PASSED` |
+| 110 | `inspector::format` | `test_check_rar5_encrypted_extra_crypt_and_data_skip` | Verifies RAR5 `FHEXTRA_CRYPT (0x01)` detection, `H_CRYPT`, and `data_size` payload skipping without `0x0004` false positives (`HIGH-09`). | `PASSED` |
+| 111 | `inspector::format` | `test_is_archive_encrypted_7z_with_leading_dir_and_empty_file` | Verifies `.7z` encryption detection scans past leading directories and 0-byte files to the first non-empty entry (`HIGH-09`). | `PASSED` |
+| 112 | `inspector::rar` | `test_escape_bsdtar_glob` | Verifies `bsdtar` wildcard escaping for `\`, `*`, `?`, `[`, and `]` (`HIGH-13`). | `PASSED` |
+| 113 | `inspector::rar` | `test_parse_bsdtar_verbose_line_locale_and_hostname_safe` | Verifies `parse_bsdtar_verbose_line` resists hostname dashes, POSIX month-named owners, and space-heavy filenames (`HIGH-13`). | `PASSED` |
+| 114 | `inspector::rar` | `test_preview_rar_entry_bytes_glob_chars_on_tar` | Verifies `preview_rar_entry_bytes` extracts literal `[2026] report.txt` cleanly via escaped globbing while rejecting unexpanded `*.txt` (`HIGH-13`). | `PASSED` |
+| 115 | `inspector::staged` | `test_inspect_staged_items_skips_temp_and_caps_cleanly` | Verifies staged inspection skips `.baytmp`/`.baypart` temp artifacts safely (`MED-09`). | `PASSED` |
+| 116 | `inspector::icon` | `test_bounded_icon_cache_eviction_cap` | Verifies `BoundedIconCache` enforces the 512-entry FIFO eviction cap (`MED-02`). | `PASSED` |
+| 117 | `inspector::icon` | `test_encode_rgba_to_png_overflow_guard` | Verifies RGBA-to-PNG encoding rejects overflowing dimensions safely without heap corruption (`MED-02`). | `PASSED` |
+| 118 | `registry` | `test_render_appx_manifest_version_and_arch` | Verifies `render_appx_manifest` binds package version and target CPU architecture dynamically (`MED-06`). | `PASSED` |
+| 119 | `registry` | `test_deploy_file_replacing_locked_updates_and_skips_identical` | Verifies atomic/staging replacement deployment and byte-identical no-op fast path (`HIGH-07`). | `PASSED` |
+| 120 | `bayzip_shell` | `test_is_supported_archive_path_checks_ext_and_rejects_dir` | Verifies extension-first archive detection, `.tzst`/`.tbz2` parity, and directory rejection (`MED-07`). | `PASSED` |
+| 121 | `bayzip_shell` | `test_enum_skip_and_next_atomicity_and_s_false_contract` | Verifies atomic `IEnumExplorerCommand` `Skip`/`Next` cursor transitions and `S_FALSE` COM ABI return semantics (`MED-07`). | `PASSED` |
+| 122 | `lib` | `test_parse_cli_args_double_dash_preserves_flag_like_filenames` | Verifies `--` end-of-options parsing preserves flag-prefixed file arguments (`MED-05`). | `PASSED` |
 
 ---
 
@@ -138,116 +157,137 @@ Bayzip enforces strict automated regression and security testing across all cont
 
 ### Backend Rust Test Suite (`cargo test --manifest-path src-tauri/Cargo.toml --workspace --lib`)
 ```text
-running 102 tests
+running 119 tests
 test compressor::tests::test_calculate_target_threads_scaling ... ok
-test compressor::tests::test_calculate_zstd_level_gamer_preset_cap ... ok
-test compressor::tests::test_should_remove_output_after_cancel_preserves_existing_file ... ok
 test compressor::tests::test_is_gamer_preset_normalization ... ok
-test compressor::tests::test_validate_encryption_support_rejects_tar_encryption ... ok
+test compressor::tests::test_should_remove_output_after_cancel_preserves_existing_file ... ok
 test compressor::tests::test_compression_task_guard_isolation ... ok
+test compressor::tests::test_validate_encryption_support_rejects_tar_encryption ... ok
+test compressor::utils::tests::test_make_unique_temp_path_distinct_and_baytmp_suffix ... ok
+test compressor::utils::tests::test_archive_base_and_rel_drive_root_and_normal_paths ... ok
+test compressor::tests::test_normalize_compress_format_and_sanitize_base_name ... ok
+test compressor::tests::test_calculate_zstd_level_gamer_preset_cap ... ok
 test compressor::utils::tests::test_is_path_excluded_dot_slash_prefix ... ok
-test extractor::bay::tests::test_calculate_bay_seekable_workers_by_storage_and_memory_budget ... ok
-test extractor::bay::tests::test_drain_bay_entry_bytes_io_error ... ok
+test compressor::bay::tests::test_brotli_error_tracking_writer_propagates_finalize_error ... ok
+test compressor::zip::tests::test_zip64_threshold_constant ... ok
+test compressor::utils::tests::test_output_artifact_filter_bare_relative_output_self_inclusion ... ok
 test compressor::utils::tests::test_is_excluded_or_temp_artifact ... ok
+test extractor::bay::tests::test_calculate_bay_seekable_workers_by_storage_and_memory_budget ... ok
 test extractor::bay::tests::test_drain_bay_entry_bytes_exact_match ... ok
+test extractor::bay::tests::test_drain_bay_entry_bytes_io_error ... ok
 test extractor::bay::tests::test_drain_bay_entry_bytes_premature_eof ... ok
 test extractor::bay::tests::test_drain_bay_entry_bytes_unaligned_chunking ... ok
 test extractor::bay::tests::test_drain_bay_entry_bytes_zero_length ... ok
 test extractor::bay::tests::test_extract_bay_archive_unencrypted_zstd_multifile_and_large_streaming ... ok
 test crypto::tests::test_chunked_aes_writer_poisoned_after_io_error_no_panic_or_nonce_reuse ... ok
-test crypto::tests::test_chunked_aes_truncation_detection ... ok
-test crypto::tests::test_chunked_aes_wrong_password ... ok
-test extractor::io::tests::test_async_writer_pool_abort_joins_before_cleanup ... ok
 test extractor::bay::tests::test_phase6_seekable_multiframe_bay_parallel_extract_preview_tester_and_corruption_rollback ... ok
+test crypto::tests::test_chunked_aes_truncation_detection ... ok
+test extractor::io::tests::test_async_writer_pool_abort_joins_before_cleanup ... ok
 test crypto::tests::test_chunked_aes_roundtrip ... ok
-test extractor::io::tests::test_create_output_file_fast_preallocates_without_extending_eof ... ok
-test extractor::io::tests::test_async_writer_pool_writes_files_and_handles_case_duplicates ... ok
-test extractor::io::tests::test_directory_cache_creates_nested_and_tracks_ancestors ... ok
 test extractor::io::tests::test_async_writer_pool_respects_byte_budget_and_propagates_errors ... ok
+test extractor::io::tests::test_async_writer_pool_writes_files_and_handles_case_duplicates ... ok
+test crypto::tests::test_chunked_aes_wrong_password ... ok
+test extractor::io::tests::test_directory_cache_creates_nested_and_tracks_ancestors ... ok
+test extractor::io::tests::test_create_output_file_fast_preallocates_without_extending_eof ... ok
 test extractor::io::tests::test_write_file_payload_direct_and_atomic_overwrite ... ok
 test extractor::sevenz::tests::test_calculate_7z_parallelism_by_storage_and_dict_memory ... ok
+test crypto::tests::test_chunked_aes_drop_and_finish ... ok
 test extractor::sevenz::tests::test_7z_cross_block_case_duplicate_serializes_last_wins ... ok
 test extractor::sevenz::tests::test_7z_encrypted_password_handling_and_roundtrip ... ok
 test extractor::io::tests::test_io_hardening_readonly_baypart_reparse_check_and_prealloc_cap ... ok
-test crypto::tests::test_chunked_aes_drop_and_finish ... ok
+test extractor::sevenz::tests::test_solid_7z_extraction_drains_excluded_entries_without_desync ... ok
 test extractor::system_tar::tests::test_parse_bsdtar_tvf_line_formats_spaces_and_security ... ok
 test extractor::system_tar::tests::test_finalize_staged_extraction_preserves_preexisting_and_filters_case_glob_segments ... ok
-test extractor::sevenz::tests::test_solid_7z_extraction_drains_excluded_entries_without_desync ... ok
-test extractor::tar::tests::test_extract_plain_tar_multifile_large_exclusions_and_zip_slip ... ok
-test extractor::tar::tests::test_extract_tar_atomic_overwrite_and_case_duplicates ... ok
 test extractor::tar::tests::test_extract_tar_gz_multimember_pigz_and_single_root_hoist ... ok
+test extractor::tar::tests::test_extract_tar_atomic_overwrite_and_case_duplicates ... ok
 test extractor::tar::tests::test_extract_tar_zst_multiframe_roundtrip ... ok
 test extractor::tar::tests::test_tar_inspector_preview_and_tester_multimember_gz_and_zst ... ok
 test extractor::tests::test_extraction_task_guard_isolation ... ok
+test extractor::tar::tests::test_extract_plain_tar_multifile_large_exclusions_and_zip_slip ... ok
 test extractor::tests::test_extraction_task_guard_records_bytes_isolated ... ok
-test extractor::tar::tests::test_extract_tar_rejects_non_tar_gz_and_zst_cleanly ... ok
 test extractor::utils::tests::test_cleanup_extracted_files_safely_removes_created_files ... ok
+test extractor::tar::tests::test_extract_tar_rejects_non_tar_gz_and_zst_cleanly ... ok
 test extractor::utils::tests::test_should_abort_fallback_on_cancel_and_password ... ok
 test extractor::zip::tests::test_calculate_zip_worker_threads_by_storage_profile ... ok
-test crypto::tests::test_bay_toc_v4_binding_rejects_cross_archive_grafting ... ok
 test extractor::zip::tests::test_parallel_zip_atomic_overwrite_and_rejects_zip_slip ... ok
 test extractor::zip::tests::test_parallel_zip_extraction_multifile_nested_and_exclusions ... ok
-test extractor::zip::tests::test_parallel_zip_handles_case_duplicate_entries_last_wins ... ok
 test inspector::bay::tests::test_locate_bay_payload_end_and_read_zstd_seek_table_validation ... ok
+test crypto::tests::test_bay_toc_v4_binding_rejects_cross_archive_grafting ... ok
+test extractor::zip::tests::test_parallel_zip_handles_case_duplicate_entries_last_wins ... ok
 test inspector::bay::tests::test_read_bay_trailer_rejects_bayetoc_v4_on_non_encrypted_header ... ok
 test inspector::bay::tests::test_read_bay_trailer_rejects_encrypted_toc_exceeding_file_bounds ... ok
-test inspector::bay::tests::test_read_bay_trailer_rejects_file_too_small ... ok
-test crypto::tests::test_chunked_aes_v4_rejects_midstream_truncation_and_flag_tampering ... ok
 test inspector::bay::tests::test_read_bay_trailer_rejects_oversized_encrypted_toc ... ok
 test inspector::bay::tests::test_read_bay_trailer_rejects_oversized_toc ... ok
 test inspector::bay::tests::test_read_bay_trailer_rejects_toc_exceeding_file_bounds ... ok
 test inspector::bay::tests::test_read_bay_trailer_rejects_zero_encrypted_toc_len ... ok
+test inspector::bay::tests::test_read_bay_trailer_rejects_file_too_small ... ok
 test inspector::bay::tests::test_read_bay_trailer_rejects_zero_toc_len ... ok
 test inspector::bay::tests::test_read_bay_trailer_valid_toc ... ok
+test inspector::format::tests::test_check_rar5_encrypted_extra_crypt_and_data_skip ... ok
 test inspector::hardware::tests::test_calculate_extract_inflight_budget_and_chunk_size ... ok
-test inspector::preview::tests::test_is_likely_utf8_text ... ok
 test inspector::format::tests::test_detect_archive_type_exact_bay_headers_no_lz4_zst_collision ... ok
 test inspector::hardware::tests::test_calculate_extract_writer_threads_by_drive_profile ... ok
+test inspector::icon::tests::test_bounded_icon_cache_eviction_cap ... ok
+test inspector::icon::tests::test_encode_rgba_to_png_overflow_guard ... ok
 test inspector::preview::tests::test_extract_entry_ext ... ok
-test extractor::bay::tests::test_extract_bay_roundtrip_with_real_baytoc_and_bayetoc_trailers ... ok
+test inspector::preview::tests::test_is_likely_utf8_text ... ok
+test inspector::rar::tests::test_parse_bsdtar_verbose_line_locale_and_hostname_safe ... ok
+test crypto::tests::test_chunked_aes_v4_rejects_midstream_truncation_and_flag_tampering ... ok
+test inspector::rar::tests::test_escape_bsdtar_glob ... ok
+test inspector::tests::test_absolute_and_drive_paths ... ok
+test inspector::format::tests::test_is_archive_encrypted_7z_with_leading_dir_and_empty_file ... ok
 test inspector::tests::test_dos_reserved_devices ... ok
 test inspector::tests::test_empty_and_dot_paths ... ok
-test inspector::tests::test_build_excluded_set_and_prefix_matching ... ok
-test inspector::tests::test_absolute_and_drive_paths ... ok
-test inspector::tests::test_rejects_unencrypted_baytoc_on_bayenc_archive ... ok
-test inspector::tests::test_trailing_period_and_space_evasion ... ok
+test inspector::staged::tests::test_inspect_staged_items_skips_temp_and_caps_cleanly ... ok
 test inspector::tests::test_invalid_characters ... ok
 test inspector::tests::test_parent_traversal ... ok
+test inspector::tests::test_build_excluded_set_and_prefix_matching ... ok
+test inspector::tests::test_rejects_unencrypted_baytoc_on_bayenc_archive ... ok
+test inspector::tests::test_trailing_period_and_space_evasion ... ok
 test inspector::tests::test_valid_paths ... ok
-test priority::tests::test_concurrent_threads_priority_guards_restore_independently ... ok
 test extractor::zip::tests::test_parallel_zip_encrypted_password_error_and_rollback ... ok
-test registry::tests::test_build_register_appx_command_uses_env_vars_not_interpolation ... ok
-test registry::tests::test_format_registration_stamp_determinism ... ok
-test priority::tests::test_midflight_background_shield_toggle_syncs_process_priority ... ok
+test extractor::bay::tests::test_extract_bay_roundtrip_with_real_baytoc_and_bayetoc_trailers ... ok
 test priority::tests::test_background_shield_toggle ... ok
+test priority::tests::test_concurrent_threads_priority_guards_restore_independently ... ok
+test registry::tests::test_build_register_appx_command_uses_env_vars_not_interpolation ... ok
+test priority::tests::test_midflight_background_shield_toggle_syncs_process_priority ... ok
+test priority::tests::test_nested_scoped_priority_guards_unwind_correctly ... ok
+test registry::tests::test_format_registration_stamp_determinism ... ok
+test registry::tests::test_render_appx_manifest_version_and_arch ... ok
 test registry::tests::test_should_skip_startup_registration_when_stamp_and_files_match ... ok
+test priority::tests::test_scoped_priority_guard_restores_thread_priority ... ok
 test tester::tests::test_concurrent_test_task_guards_do_not_clobber_tokens ... ok
 test tester::tests::test_should_abort_test_fallback_blocks_cancel_and_password ... ok
+test registry::tests::test_deploy_file_replacing_locked_updates_and_skips_identical ... ok
 test tester::tests::test_test_bay_stream_detects_missing_eof_marker ... ok
-test tests::test_collect_system_specs ... ok
-test tests::test_is_mini_extract_invocation_skips_startup_sync ... ok
 test tester::tests::test_tester_task_guard_isolation ... ok
-test tests::test_parse_cli_args_gui_compress_and_extract ... ok
-test types::tests::test_compress_payload_debug_redacts_password ... ok
-test types::tests::test_task_cancel_token_lifecycle ... ok
+test tests::test_is_mini_extract_invocation_skips_startup_sync ... ok
+test tests::test_collect_system_specs ... ok
 test tester::tests::test_test_tar_archive_delegates_xz_and_bz2 ... ok
+test tests::test_parse_cli_args_double_dash_preserves_flag_like_filenames ... ok
+test tests::test_parse_cli_args_gui_compress_and_extract ... ok
 test types::tests::test_task_cancel_tokens_are_isolated ... ok
-test extractor::bay::tests::test_phase6_headless_gamer_preset_creates_multiframe_8mb_seekable_bayg ... ok
-test extractor::bay::tests::test_extract_bay_stream_eof_drain_and_truncation_detection ... ok
-test priority::tests::test_nested_scoped_priority_guards_unwind_correctly ... ok
+test types::tests::test_task_cancel_token_lifecycle ... ok
+test types::tests::test_compress_payload_debug_redacts_password ... ok
+test inspector::rar::tests::test_preview_rar_entry_bytes_glob_chars_on_tar ... ok
 test extractor::sevenz::tests::test_parallel_7z_multiblock_extraction_exclusions_empty_files_and_zip_slip ... ok
-test priority::tests::test_scoped_priority_guard_restores_thread_priority ... ok
+test extractor::bay::tests::test_extract_bay_stream_eof_drain_and_truncation_detection ... ok
+test extractor::bay::tests::test_phase6_headless_gamer_preset_creates_multiframe_8mb_seekable_bayg ... ok
 test extractor::system_tar::tests::test_extract_with_system_tar_single_pass_roundtrip_exclusions_and_security ... ok
 test inspector::tests::test_inspect_encrypted_bay_wrong_password_returns_err ... ok
 test extractor::bay::tests::test_extract_bay_archive_encrypted_v3_pipelined_roundtrip_and_wrong_password ... ok
 test extractor::bay::tests::test_bay_audit_seek_table_tester_invalid_entry_type_and_oversized_toc ... ok
 
-test result: ok. 102 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.96s
+test result: ok. 119 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.59s
 
-running 1 test
+     Running unittests src\lib.rs (src-tauri\target\debug\deps\bayzip_shell-074190ddaeab439f.exe)
+
+running 3 tests
+test tests::test_enum_skip_and_next_atomicity_and_s_false_contract ... ok
 test tests::test_lock_server_saturates_and_never_underflows_object_count ... ok
+test tests::test_is_supported_archive_path_checks_ext_and_rejects_dir ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
 
 ### Frontend TypeScript Static Analysis (`npx tsc --noEmit`)

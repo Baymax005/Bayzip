@@ -19,6 +19,8 @@ use crate::inspector::detect_archive_type;
 
 thread_local! {
     static CURRENT_TEST_TOKEN: RefCell<Option<TaskCancelToken>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static IN_TEST_CANCEL_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 static ACTIVE_TEST_TOKEN: Mutex<Vec<TaskCancelToken>> = Mutex::new(Vec::new());
@@ -33,8 +35,15 @@ impl TestTaskGuard {
         CURRENT_TEST_TOKEN.with(|cell| {
             *cell.borrow_mut() = Some(token.clone());
         });
+        #[cfg(not(test))]
         if let Ok(mut lock) = ACTIVE_TEST_TOKEN.lock() {
             lock.push(token.clone());
+        }
+        #[cfg(test)]
+        if IN_TEST_CANCEL_TEST.with(|c| c.get()) {
+            if let Ok(mut lock) = ACTIVE_TEST_TOKEN.lock() {
+                lock.push(token.clone());
+            }
         }
         Self { token }
     }
@@ -1029,8 +1038,21 @@ pub fn test_archive_sync(
 mod tests {
     use super::*;
 
+    static TEST_CANCEL_MUTEX: Mutex<()> = Mutex::new(());
+
+    struct CancelTestScope;
+    impl Drop for CancelTestScope {
+        fn drop(&mut self) {
+            IN_TEST_CANCEL_TEST.with(|c| c.set(false));
+        }
+    }
+
     #[test]
     fn test_tester_task_guard_isolation() {
+        let _lock = TEST_CANCEL_MUTEX.lock().unwrap();
+        IN_TEST_CANCEL_TEST.with(|c| c.set(true));
+        let _scope = CancelTestScope;
+
         {
             let guard1 = TestTaskGuard::new();
             assert!(!is_test_cancelled());
@@ -1085,6 +1107,10 @@ mod tests {
 
     #[test]
     fn test_concurrent_test_task_guards_do_not_clobber_tokens() {
+        let _lock = TEST_CANCEL_MUTEX.lock().unwrap();
+        IN_TEST_CANCEL_TEST.with(|c| c.set(true));
+        let _scope = CancelTestScope;
+
         let g1 = TestTaskGuard::new();
         let t1 = g1.token();
         let g2 = TestTaskGuard::new();

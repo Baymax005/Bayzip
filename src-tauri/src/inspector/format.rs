@@ -167,21 +167,43 @@ fn read_rar5_vint(buf: &[u8], offset: &mut usize) -> Option<u64> {
 }
 
 fn check_rar5_encrypted(file: &mut File) -> bool {
-    let mut buf = [0u8; 8192];
-    let _ = file.seek(std::io::SeekFrom::Start(8));
-    let n = match file.read(&mut buf) {
-        Ok(n) => n,
+    let file_len = match file.metadata() {
+        Ok(m) => m.len(),
         Err(_) => return false,
     };
-    let mut offset = 0;
-    while offset + 4 < n {
-        offset += 4; // Skip CRC32
-        let header_size = match read_rar5_vint(&buf[..n], &mut offset) {
-            Some(sz) => sz as usize,
-            None => break,
+    let mut pos: u64 = 8; // After RAR5 8-byte signature ("Rar!\x1a\x07\x01\x00")
+    for _ in 0..512 {
+        if pos.saturating_add(6) > file_len {
+            break;
+        }
+        if file.seek(std::io::SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut prefix = [0u8; 14];
+        let read_n = match file.read(&mut prefix) {
+            Ok(n) if n >= 6 => n,
+            _ => break,
         };
-        let header_start = offset;
-        let header_type = match read_rar5_vint(&buf[..n], &mut offset) {
+        let mut off = 4usize; // Skip 4-byte CRC32
+        let header_size = match read_rar5_vint(&prefix[..read_n], &mut off) {
+            Some(sz) if sz > 0 && sz <= 2 * 1024 * 1024 => sz,
+            _ => break,
+        };
+        let header_start = pos + off as u64;
+        let header_end = match header_start.checked_add(header_size) {
+            Some(end) if end <= file_len => end,
+            _ => break,
+        };
+        if file.seek(std::io::SeekFrom::Start(header_start)).is_err() {
+            break;
+        }
+        let mut header_buf = vec![0u8; header_size as usize];
+        if file.read_exact(&mut header_buf).is_err() {
+            break;
+        }
+
+        let mut h_off = 0usize;
+        let header_type = match read_rar5_vint(&header_buf, &mut h_off) {
             Some(t) => t,
             None => break,
         };
@@ -189,15 +211,66 @@ fn check_rar5_encrypted(file: &mut File) -> bool {
         if header_type == 4 {
             return true;
         }
-        let header_flags = match read_rar5_vint(&buf[..n], &mut offset) {
+        // Header type 5 is End of archive
+        if header_type == 5 {
+            break;
+        }
+        let header_flags = match read_rar5_vint(&header_buf, &mut h_off) {
             Some(f) => f,
             None => break,
         };
-        // Header type 2 is file header (flag 0x0004 indicates password protection)
-        if header_type == 2 && (header_flags & 0x0004) != 0 {
-            return true;
+        let extra_size = if (header_flags & 0x0001) != 0 {
+            match read_rar5_vint(&header_buf, &mut h_off) {
+                Some(sz) => sz,
+                None => break,
+            }
+        } else {
+            0
+        };
+        let data_size = if (header_flags & 0x0002) != 0 {
+            match read_rar5_vint(&header_buf, &mut h_off) {
+                Some(sz) => sz,
+                None => break,
+            }
+        } else {
+            0
+        };
+
+        // Header type 2 is File header: per-file encryption uses Extra Area record FHEXTRA_CRYPT (0x01)
+        if header_type == 2 && (header_flags & 0x0001) != 0 && extra_size > 0 {
+            if let Ok(extra_sz_usize) = usize::try_from(extra_size) {
+                if extra_sz_usize <= header_buf.len()
+                    && h_off <= header_buf.len() - extra_sz_usize
+                {
+                    let mut e_off = header_buf.len() - extra_sz_usize;
+                    while e_off < header_buf.len() {
+                        let rec_size = match read_rar5_vint(&header_buf, &mut e_off) {
+                            Some(sz) if sz > 0 => sz,
+                            _ => break,
+                        };
+                        let rec_start = e_off;
+                        let rec_end = match usize::try_from(rec_size)
+                            .ok()
+                            .and_then(|s| rec_start.checked_add(s))
+                        {
+                            Some(end) if end <= header_buf.len() => end,
+                            _ => break,
+                        };
+                        if let Some(rec_type) = read_rar5_vint(&header_buf[..rec_end], &mut e_off) {
+                            if rec_type == 0x01 {
+                                return true; // FHEXTRA_CRYPT
+                            }
+                        }
+                        e_off = rec_end;
+                    }
+                }
+            }
         }
-        offset = header_start.saturating_add(header_size);
+
+        pos = match header_end.checked_add(data_size) {
+            Some(next) if next > pos => next,
+            _ => break,
+        };
     }
     false
 }
@@ -243,11 +316,24 @@ pub fn is_archive_encrypted(path: &Path) -> bool {
         if let Ok(file) = File::open(path) {
             match sevenz_rust2::ArchiveReader::new(file, Password::empty()) {
                 Ok(mut reader) => {
-                    if let Err(sevenz_rust2::Error::PasswordRequired) = reader.for_each_entries(|_, _| Ok(false)) {
+                    let res = reader.for_each_entries(|entry, r| {
+                        if entry.is_directory() || entry.size() == 0 {
+                            return Ok(true);
+                        }
+                        let mut b = [0u8; 1];
+                        let _ = r.read(&mut b).map_err(sevenz_rust2::Error::from)?;
+                        Ok(false)
+                    });
+                    if matches!(
+                        res,
+                        Err(sevenz_rust2::Error::PasswordRequired)
+                            | Err(sevenz_rust2::Error::MaybeBadPassword(_))
+                    ) {
                         return true;
                     }
                 }
-                Err(sevenz_rust2::Error::PasswordRequired) => {
+                Err(sevenz_rust2::Error::PasswordRequired)
+                | Err(sevenz_rust2::Error::MaybeBadPassword(_)) => {
                     return true;
                 }
                 _ => {}
@@ -311,6 +397,138 @@ mod tests {
             let p = write_bytes(&format!("valid_{}.dat", idx), *magic);
             assert_eq!(detect_archive_type(&p), ArchiveFormat::Bay);
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn encode_rar5_vint(mut val: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (val & 0x7F) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn build_rar5_block(header_type: u64, flags: u64, extra: Option<&[u8]>, data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&encode_rar5_vint(header_type));
+        body.extend_from_slice(&encode_rar5_vint(flags));
+        if (flags & 0x0001) != 0 {
+            let ex_len = extra.map(|e| e.len()).unwrap_or(0) as u64;
+            body.extend_from_slice(&encode_rar5_vint(ex_len));
+        }
+        if (flags & 0x0002) != 0 {
+            body.extend_from_slice(&encode_rar5_vint(data.len() as u64));
+        }
+        if let Some(ex) = extra {
+            body.extend_from_slice(ex);
+        }
+
+        let mut block = Vec::new();
+        block.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // Dummy CRC32
+        block.extend_from_slice(&encode_rar5_vint(body.len() as u64));
+        block.extend_from_slice(&body);
+        block.extend_from_slice(data);
+        block
+    }
+
+    #[test]
+    fn test_check_rar5_encrypted_extra_crypt_and_data_skip() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_rar5_encrypt_detect");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let rar5_sig = b"Rar!\x1a\x07\x01\x00";
+
+        // 1. Unencrypted file whose data payload contains spoofed H_CRYPT (type 4) bytes,
+        // plus HFL_SKIPIFUNKNOWN (0x0004) in header_flags — must return false.
+        let mut unenc = rar5_sig.to_vec();
+        let spoof_payload = build_rar5_block(4, 0, None, &[]);
+        unenc.extend_from_slice(&build_rar5_block(2, 0x0002 | 0x0004, None, &spoof_payload));
+        unenc.extend_from_slice(&build_rar5_block(5, 0, None, &[]));
+        let unenc_path = base.join("unenc.rar");
+        std::fs::write(&unenc_path, &unenc).unwrap();
+        assert!(!is_archive_encrypted(&unenc_path));
+
+        // 2. Non-header-encrypted RAR5 file with FHEXTRA_CRYPT (0x01) in extra area — must return true.
+        let mut extra_rec = Vec::new();
+        let rec_body = [0x01u8, 0x00u8, 0x00u8]; // rec_type = 0x01 (FHEXTRA_CRYPT) + payload
+        extra_rec.extend_from_slice(&encode_rar5_vint(rec_body.len() as u64));
+        extra_rec.extend_from_slice(&rec_body);
+
+        let mut file_enc = rar5_sig.to_vec();
+        file_enc.extend_from_slice(&build_rar5_block(1, 0, None, &[])); // MAIN_HEAD
+        file_enc.extend_from_slice(&build_rar5_block(2, 0x0001 | 0x0002, Some(&extra_rec), b"cipher"));
+        file_enc.extend_from_slice(&build_rar5_block(5, 0, None, &[]));
+        let file_enc_path = base.join("file_enc.rar");
+        std::fs::write(&file_enc_path, &file_enc).unwrap();
+        assert!(is_archive_encrypted(&file_enc_path));
+
+        // 3. Header-encrypted RAR5 (H_CRYPT type 4) — must return true.
+        let mut hdr_enc = rar5_sig.to_vec();
+        hdr_enc.extend_from_slice(&build_rar5_block(4, 0, None, &[]));
+        let hdr_enc_path = base.join("hdr_enc.rar");
+        std::fs::write(&hdr_enc_path, &hdr_enc).unwrap();
+        assert!(is_archive_encrypted(&hdr_enc_path));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_is_archive_encrypted_7z_with_leading_dir_and_empty_file() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_7z_encrypt_detect");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let write_7z = |name: &str, pwd: Option<&str>| -> std::path::PathBuf {
+            let p = base.join(name);
+            let f = File::create(&p).unwrap();
+            let mut sz = sevenz_rust2::ArchiveWriter::new(f).unwrap();
+            let mut methods: Vec<sevenz_rust2::EncoderConfiguration> = Vec::new();
+            if let Some(pw) = pwd {
+                methods.push(sevenz_rust2::encoder_options::AesEncoderOptions::new(pw.into()).into());
+            }
+            methods.push(sevenz_rust2::encoder_options::Lzma2Options::from_level(1).into());
+            sz.set_content_methods(methods);
+            sz.set_encrypt_header(false);
+
+            let mut dir_entry = sevenz_rust2::ArchiveEntry::new_directory("empty_dir/");
+            dir_entry.has_stream = false;
+            sz.push_archive_entry::<&[u8]>(dir_entry, None).unwrap();
+
+            let empty_file = sevenz_rust2::ArchiveEntry::new_file("zero.txt");
+            sz.push_archive_entry(empty_file, Some(std::io::Cursor::new(b"".as_slice())))
+                .unwrap();
+
+            let secret_file = sevenz_rust2::ArchiveEntry::new_file("payload.txt");
+            sz.push_archive_entry(
+                secret_file,
+                Some(std::io::Cursor::new(b"sensitive content".as_slice())),
+            )
+            .unwrap();
+            sz.finish().unwrap();
+            p
+        };
+
+        let enc_7z = write_7z("locked_plain_hdr.7z", Some("Secret123"));
+        assert!(is_archive_encrypted(&enc_7z));
+
+        let plain_7z = write_7z("plain.7z", None);
+        assert!(!is_archive_encrypted(&plain_7z));
 
         let _ = std::fs::remove_dir_all(&base);
     }

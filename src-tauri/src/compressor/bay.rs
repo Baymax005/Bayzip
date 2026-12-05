@@ -9,7 +9,61 @@ use crate::types::{ArchiveEntryItem, CompressProgress};
 use crate::inspector::{safe_atomic_rename, get_optimal_read_slice, get_optimal_write_buffer};
 use crate::crypto::ChunkedAesWriter;
 use super::{is_compression_cancelled, calculate_target_threads, calculate_zstd_level, get_io_buffers, is_gamer_preset};
-use super::utils::{is_precompressed_file, is_path_excluded, is_excluded_or_temp_artifact};
+use super::utils::{
+    archive_base_and_rel, is_path_excluded, is_precompressed_file, lossy_file_name,
+    make_unique_temp_path, OutputArtifactFilter, MAX_WALK_DEPTH,
+};
+
+pub struct ErrorTrackingWriter<W: Write> {
+    inner: W,
+    last_error: Option<std::io::Error>,
+}
+
+impl<W: Write> ErrorTrackingWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            last_error: None,
+        }
+    }
+
+    pub fn into_inner(self) -> std::io::Result<W> {
+        if let Some(err) = self.last_error {
+            return Err(err);
+        }
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for ErrorTrackingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(ref err) = self.last_error {
+            return Err(std::io::Error::new(err.kind(), err.to_string()));
+        }
+        match self.inner.write(buf) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                let cloned = std::io::Error::new(e.kind(), e.to_string());
+                self.last_error = Some(e);
+                Err(cloned)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(ref err) = self.last_error {
+            return Err(std::io::Error::new(err.kind(), err.to_string()));
+        }
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let cloned = std::io::Error::new(e.kind(), e.to_string());
+                self.last_error = Some(e);
+                Err(cloned)
+            }
+        }
+    }
+}
 
 pub const BAY_GAMER_SEEK_FRAME_SIZE: usize = 8 * 1024 * 1024; // 8 MB frames (.bayg)
 pub const BAY_STD_SEEK_FRAME_SIZE: usize = 16 * 1024 * 1024;  // 16 MB frames (.bay)
@@ -254,51 +308,60 @@ pub fn write_dir_to_bay_archive<W: Write>(
     last_emit: &mut Instant,
     toc_entries: &mut Vec<ArchiveEntryItem>,
     excluded: Option<&std::collections::HashSet<String>>,
-    output_path: Option<&Path>,
-    temp_path: Option<&Path>,
+    artifact_filter: &OutputArtifactFilter,
 ) -> Result<(), String> {
-    if depth > 32 {
-        return Ok(());
+    if depth > MAX_WALK_DEPTH {
+        return Err(format!(
+            "Directory nesting exceeds maximum supported depth ({}) at '{}'",
+            MAX_WALK_DEPTH,
+            dir.display()
+        ));
     }
     if let Ok(read_dir) = std::fs::read_dir(dir) {
-        let mut entries: Vec<_> = read_dir.flatten().collect();
-        // Solid archiving heuristic:
-        // Group compressible files together before high-entropy pre-compressed media.
-        entries.sort_by_key(|e| is_precompressed_file(&e.path()));
-        for entry in entries {
+        let mut entries = Vec::new();
+        for entry in read_dir.flatten() {
             if is_compression_cancelled() {
                 return Err("Compression cancelled by user".to_string());
             }
             let ep = entry.path();
-            if is_excluded_or_temp_artifact(&ep, output_path, temp_path) {
+            if artifact_filter.is_excluded(&ep) {
                 continue;
             }
             let rel = ep.strip_prefix(base_parent).unwrap_or(&ep);
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let clean_rel = rel_str.trim_start_matches('/');
-            if is_path_excluded(clean_rel, excluded) {
+            let clean_rel = rel_str.trim_start_matches('/').to_string();
+            if clean_rel.is_empty() || is_path_excluded(&clean_rel, excluded) {
                 continue;
             }
             if let Ok(m) = std::fs::symlink_metadata(&ep) {
                 if m.file_type().is_symlink() {
                     continue;
                 }
-                if m.is_file() {
-                    write_file_to_bay_archive(&ep, clean_rel, encoder, read_buf, bytes_processed, total_original, app, last_emit, toc_entries)?;
-                } else if m.is_dir() {
-                    let dir_name = format!("{}/", clean_rel);
-                    let dir_bytes = dir_name.as_bytes();
-                    encoder.write_all(&[2u8]).map_err(|e| e.to_string())?; // 2 = Directory entry
-                    encoder.write_all(&(dir_bytes.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-                    encoder.write_all(dir_bytes).map_err(|e| e.to_string())?;
-                    encoder.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?;
-                    toc_entries.push(ArchiveEntryItem {
-                        name: dir_name,
-                        size: 0,
-                        is_dir: true,
-                    });
-                    write_dir_to_bay_archive(&ep, base_parent, encoder, read_buf, bytes_processed, total_original, app, depth + 1, last_emit, toc_entries, excluded, output_path, temp_path)?;
-                }
+                entries.push((ep, clean_rel, m));
+            }
+        }
+        // Solid archiving heuristic:
+        // Group compressible files together before high-entropy pre-compressed media.
+        entries.sort_by_cached_key(|(ep, _, m)| m.is_file() && is_precompressed_file(ep));
+        for (ep, clean_rel, m) in entries {
+            if is_compression_cancelled() {
+                return Err("Compression cancelled by user".to_string());
+            }
+            if m.is_file() {
+                write_file_to_bay_archive(&ep, &clean_rel, encoder, read_buf, bytes_processed, total_original, app, last_emit, toc_entries)?;
+            } else if m.is_dir() {
+                let dir_name = format!("{}/", clean_rel);
+                let dir_bytes = dir_name.as_bytes();
+                encoder.write_all(&[2u8]).map_err(|e| e.to_string())?; // 2 = Directory entry
+                encoder.write_all(&(dir_bytes.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+                encoder.write_all(dir_bytes).map_err(|e| e.to_string())?;
+                encoder.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?;
+                toc_entries.push(ArchiveEntryItem {
+                    name: dir_name,
+                    size: 0,
+                    is_dir: true,
+                });
+                write_dir_to_bay_archive(&ep, base_parent, encoder, read_buf, bytes_processed, total_original, app, depth + 1, last_emit, toc_entries, excluded, artifact_filter)?;
             }
         }
     }
@@ -308,8 +371,7 @@ pub fn write_dir_to_bay_archive<W: Write>(
 #[allow(clippy::too_many_arguments)]
 fn write_bay_items<W: Write>(
     ordered_files: &[String],
-    output_path: &Path,
-    temp_path: &Path,
+    artifact_filter: &OutputArtifactFilter,
     encoder: &mut W,
     read_buf: &mut [u8],
     bytes_processed: &mut u64,
@@ -324,14 +386,11 @@ fn write_bay_items<W: Write>(
             return Err("Compression cancelled by user".to_string());
         }
         let p = Path::new(file_str);
-        if is_excluded_or_temp_artifact(p, Some(output_path), Some(temp_path)) {
+        if artifact_filter.is_excluded(p) {
             continue;
         }
-        let parent_dir = p.parent().unwrap_or_else(|| Path::new("."));
-        let rel = p.strip_prefix(parent_dir).unwrap_or(p);
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let clean_rel = rel_str.trim_start_matches('/').to_string();
-        if is_path_excluded(&clean_rel, excluded) {
+        let (parent_dir, clean_rel) = archive_base_and_rel(p);
+        if !clean_rel.is_empty() && is_path_excluded(&clean_rel, excluded) {
             continue;
         }
         if let Ok(m) = std::fs::symlink_metadata(p) {
@@ -339,8 +398,9 @@ fn write_bay_items<W: Write>(
                 continue;
             }
             if m.is_file() {
-                let filename = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-                write_file_to_bay_archive(p, filename, encoder, read_buf, bytes_processed, total_original, app, last_emit, toc_entries)?;
+                let filename = lossy_file_name(p)
+                    .ok_or_else(|| format!("Invalid empty filename for '{}'", p.display()))?;
+                write_file_to_bay_archive(p, &filename, encoder, read_buf, bytes_processed, total_original, app, last_emit, toc_entries)?;
             } else if m.is_dir() {
                 if !clean_rel.is_empty() {
                     let dir_name = format!("{}/", clean_rel);
@@ -355,7 +415,7 @@ fn write_bay_items<W: Write>(
                         is_dir: true,
                     });
                 }
-                write_dir_to_bay_archive(p, parent_dir, encoder, read_buf, bytes_processed, total_original, app, 0, last_emit, toc_entries, excluded, Some(output_path), Some(temp_path))?;
+                write_dir_to_bay_archive(p, parent_dir, encoder, read_buf, bytes_processed, total_original, app, 0, last_emit, toc_entries, excluded, artifact_filter)?;
             }
         }
     }
@@ -414,13 +474,13 @@ pub fn write_bay_toc_trailer<W: Write>(
     toc_ctx: Option<&crate::crypto::BayTocContext>,
 ) -> std::io::Result<()> {
     if toc_entries.is_empty() {
-        return Ok(());
+        return file_writer.flush();
     }
 
     let mut toc_json = serde_json::to_vec(toc_entries).unwrap_or_default();
     if toc_json.is_empty() || (toc_json.len() as u64) > crate::inspector::bay::MAX_TOC_SIZE {
         toc_json.zeroize();
-        return Ok(());
+        return file_writer.flush();
     }
 
     let res = (|| -> std::io::Result<()> {
@@ -429,7 +489,7 @@ pub fn write_bay_toc_trailer<W: Write>(
             let enc_toc_len = encrypted_toc.len() as u64;
             if enc_toc_len > crate::inspector::bay::MAX_TOC_SIZE {
                 encrypted_toc.zeroize();
-                return Ok(());
+                return file_writer.flush();
             }
 
             file_writer.write_all(&encrypted_toc)?;
@@ -473,10 +533,8 @@ pub fn compress_bay(
 
     let pwd_trimmed = password.map(|s| s.trim()).filter(|s| !s.is_empty());
 
-    let temp_final = output_path.with_file_name(format!(
-        "{}.baytmp",
-        output_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| "archive.bay".into())
-    ));
+    let temp_final = make_unique_temp_path(output_path, "archive.bay");
+    let artifact_filter = OutputArtifactFilter::new(Some(output_path), Some(&temp_final));
 
     let res = (|| -> Result<(), String> {
         let algo_lower = algorithm.to_lowercase();
@@ -516,7 +574,11 @@ pub fn compress_bay(
         // Solid archiving heuristic: group compressible text/code/binaries together first,
         // placing high-entropy pre-compressed media at the end.
         let mut ordered_files = files.to_vec();
-        ordered_files.sort_by_key(|f| is_precompressed_file(Path::new(f)));
+        ordered_files.sort_by_cached_key(|f| {
+            std::fs::symlink_metadata(f)
+                .map(|m| !m.file_type().is_symlink() && m.is_file() && is_precompressed_file(Path::new(f)))
+                .unwrap_or(false)
+        });
 
         if algo_lower.contains("brotli") {
             let mut out_sink = out_writer;
@@ -529,11 +591,11 @@ pub fn compress_bay(
                 s if s <= 75 => 9,
                 _ => 11,
             };
-            let mut encoder = brotli::CompressorWriter::new(out_sink, 64 * 1024, quality, 22);
+            let tracked_sink = ErrorTrackingWriter::new(out_sink);
+            let mut encoder = brotli::CompressorWriter::new(tracked_sink, 64 * 1024, quality, 22);
             write_bay_items(
                 &ordered_files,
-                output_path,
-                &temp_final,
+                &artifact_filter,
                 &mut encoder,
                 &mut read_buf.0,
                 &mut bytes_processed,
@@ -554,7 +616,9 @@ pub fn compress_bay(
                 total_bytes: total_original,
             });
             encoder.flush().map_err(|e| format!("Brotli flush error: {}", e))?;
-            let finished_writer = encoder.into_inner();
+            let tracked_out = encoder.into_inner();
+            let finished_writer = tracked_out.into_inner()
+                .map_err(|e| format!("Brotli finalize write error: {}", e))?;
             let (mut file_writer, toc_ctx) = finished_writer.finish().map_err(|e| format!("Brotli finalize error: {}", e))?;
             write_bay_toc_trailer(&mut file_writer, &toc_entries, toc_ctx.as_ref())
                 .map_err(|e| format!("Failed to write TOC: {}", e))?;
@@ -565,8 +629,7 @@ pub fn compress_bay(
             let mut encoder = lz4_flex::frame::FrameEncoder::new(out_sink);
             write_bay_items(
                 &ordered_files,
-                output_path,
-                &temp_final,
+                &artifact_filter,
                 &mut encoder,
                 &mut read_buf.0,
                 &mut bytes_processed,
@@ -617,8 +680,7 @@ pub fn compress_bay(
                 .map_err(|e| format!("Failed to initialize compression encoder: {}", e))?;
                 write_bay_items(
                     &ordered_files,
-                    output_path,
-                    &temp_final,
+                    &artifact_filter,
                     &mut encoder,
                     &mut read_buf.0,
                     &mut bytes_processed,
@@ -651,8 +713,7 @@ pub fn compress_bay(
                 }
                 write_bay_items(
                     &ordered_files,
-                    output_path,
-                    &temp_final,
+                    &artifact_filter,
                     &mut encoder,
                     &mut read_buf.0,
                     &mut bytes_processed,
@@ -702,10 +763,11 @@ pub fn headless_quick_compress_bay(p: &Path, output_path: &Path, is_gamer: bool)
 }
 
 pub fn headless_quick_compress_bay_items(paths: &[&Path], output_path: &Path, is_gamer: bool) -> Result<(), String> {
-    let temp_output = output_path.with_file_name(format!(
-        "{}.baytmp",
-        output_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| "archive.bay".into())
-    ));
+    if is_compression_cancelled() {
+        return Err("Compression cancelled by user".to_string());
+    }
+    let temp_output = make_unique_temp_path(output_path, "archive.bay");
+    let artifact_filter = OutputArtifactFilter::new(Some(output_path), Some(&temp_output));
 
     let res = (|| -> Result<(), String> {
         let mut toc_entries: Vec<ArchiveEntryItem> = Vec::new();
@@ -746,91 +808,98 @@ pub fn headless_quick_compress_bay_items(paths: &[&Path], output_path: &Path, is
             read_buf: &mut [u8],
             depth: usize,
             toc_entries: &mut Vec<ArchiveEntryItem>,
-            output_path: &Path,
-            temp_path: &Path,
+            artifact_filter: &OutputArtifactFilter,
         ) -> Result<(), String> {
-            if depth > 32 {
-                return Ok(());
+            if depth > MAX_WALK_DEPTH {
+                return Err(format!(
+                    "Directory nesting exceeds maximum supported depth ({}) at '{}'",
+                    MAX_WALK_DEPTH,
+                    dir.display()
+                ));
             }
             if is_compression_cancelled() {
                 return Err("Compression cancelled by user".to_string());
             }
             if let Ok(read_dir) = std::fs::read_dir(dir) {
-                let mut entries: Vec<_> = read_dir.flatten().collect();
-                entries.sort_by_key(|e| is_precompressed_file(&e.path()));
-                for entry in entries {
+                let mut entries = Vec::new();
+                for entry in read_dir.flatten() {
                     if is_compression_cancelled() {
                         return Err("Compression cancelled by user".to_string());
                     }
                     let entry_path = entry.path();
-                    if is_excluded_or_temp_artifact(&entry_path, Some(output_path), Some(temp_path)) {
+                    if artifact_filter.is_excluded(&entry_path) {
+                        continue;
+                    }
+                    let rel_name = entry_path.strip_prefix(base_parent).unwrap_or(&entry_path);
+                    let rel_str = rel_name.to_string_lossy().replace('\\', "/");
+                    let clean_rel = rel_str.trim_start_matches('/').to_string();
+                    if clean_rel.is_empty() {
                         continue;
                     }
                     if let Ok(m) = std::fs::symlink_metadata(&entry_path) {
                         if m.file_type().is_symlink() {
                             continue;
                         }
-                        if m.is_file() {
-                            let mut f = File::open(&entry_path).map_err(|e| e.to_string())?;
-                            let rel_name = entry_path.strip_prefix(base_parent).unwrap_or(&entry_path);
-                            let rel_str = rel_name.to_string_lossy().replace('\\', "/");
-                            let clean_rel = rel_str.trim_start_matches('/').to_string();
-                            let bytes = clean_rel.as_bytes();
-                            let file_size = f.metadata().map(|m| m.len()).unwrap_or(m.len());
-                            encoder.write_all(&[1u8]).map_err(|e| e.to_string())?;
-                            encoder.write_all(&(bytes.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-                            encoder.write_all(bytes).map_err(|e| e.to_string())?;
-                            encoder.write_all(&file_size.to_le_bytes()).map_err(|e| e.to_string())?;
-                            toc_entries.push(ArchiveEntryItem {
-                                name: clean_rel.clone(),
-                                size: file_size,
-                                is_dir: false,
-                            });
+                        entries.push((entry_path, clean_rel, m));
+                    }
+                }
+                entries.sort_by_cached_key(|(ep, _, m)| m.is_file() && is_precompressed_file(ep));
+                for (entry_path, clean_rel, m) in entries {
+                    if is_compression_cancelled() {
+                        return Err("Compression cancelled by user".to_string());
+                    }
+                    if m.is_file() {
+                        let mut f = File::open(&entry_path).map_err(|e| e.to_string())?;
+                        let bytes = clean_rel.as_bytes();
+                        let file_size = f.metadata().map(|fm| fm.len()).unwrap_or(m.len());
+                        encoder.write_all(&[1u8]).map_err(|e| e.to_string())?;
+                        encoder.write_all(&(bytes.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+                        encoder.write_all(bytes).map_err(|e| e.to_string())?;
+                        encoder.write_all(&file_size.to_le_bytes()).map_err(|e| e.to_string())?;
+                        toc_entries.push(ArchiveEntryItem {
+                            name: clean_rel.clone(),
+                            size: file_size,
+                            is_dir: false,
+                        });
 
-                            let slice_size = get_optimal_read_slice(&entry_path);
-                            let mut written: u64 = 0;
-                            while written < file_size {
-                                if is_compression_cancelled() {
-                                    return Err("Compression cancelled by user".to_string());
-                                }
-                                let to_read = ((file_size - written) as usize).min(read_buf.len()).min(slice_size);
-                                match f.read(&mut read_buf[..to_read]) {
-                                    Ok(0) => break,
-                                    Ok(n) => {
-                                        encoder.write_all(&read_buf[..n]).map_err(|e| e.to_string())?;
-                                        written += n as u64;
-                                    }
-                                    Err(e) => return Err(format!("Failed reading '{}': {}", clean_rel, e)),
-                                }
+                        let slice_size = get_optimal_read_slice(&entry_path);
+                        let mut written: u64 = 0;
+                        while written < file_size {
+                            if is_compression_cancelled() {
+                                return Err("Compression cancelled by user".to_string());
                             }
-                            if written < file_size {
-                                let zeros = [0u8; 4096];
-                                let mut rem = file_size - written;
-                                while rem > 0 {
-                                    let to_write = (rem as usize).min(zeros.len());
-                                    encoder.write_all(&zeros[..to_write]).map_err(|e| e.to_string())?;
-                                    rem -= to_write as u64;
+                            let to_read = ((file_size - written) as usize).min(read_buf.len()).min(slice_size);
+                            match f.read(&mut read_buf[..to_read]) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    encoder.write_all(&read_buf[..n]).map_err(|e| e.to_string())?;
+                                    written += n as u64;
                                 }
+                                Err(e) => return Err(format!("Failed reading '{}': {}", clean_rel, e)),
                             }
-                        } else if m.is_dir() {
-                            let rel_name = entry_path.strip_prefix(base_parent).unwrap_or(&entry_path);
-                            let rel_str = rel_name.to_string_lossy().replace('\\', "/");
-                            let clean_rel = rel_str.trim_start_matches('/').to_string();
-                            if !clean_rel.is_empty() {
-                                let dir_name = format!("{}/", clean_rel);
-                                let dir_bytes = dir_name.as_bytes();
-                                encoder.write_all(&[2u8]).map_err(|e| e.to_string())?;
-                                encoder.write_all(&(dir_bytes.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
-                                encoder.write_all(dir_bytes).map_err(|e| e.to_string())?;
-                                encoder.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?;
-                                toc_entries.push(ArchiveEntryItem {
-                                    name: dir_name,
-                                    size: 0,
-                                    is_dir: true,
-                                });
-                            }
-                            add_dir(&entry_path, base_parent, encoder, read_buf, depth + 1, toc_entries, output_path, temp_path)?;
                         }
+                        if written < file_size {
+                            let zeros = [0u8; 4096];
+                            let mut rem = file_size - written;
+                            while rem > 0 {
+                                let to_write = (rem as usize).min(zeros.len());
+                                encoder.write_all(&zeros[..to_write]).map_err(|e| e.to_string())?;
+                                rem -= to_write as u64;
+                            }
+                        }
+                    } else if m.is_dir() {
+                        let dir_name = format!("{}/", clean_rel);
+                        let dir_bytes = dir_name.as_bytes();
+                        encoder.write_all(&[2u8]).map_err(|e| e.to_string())?;
+                        encoder.write_all(&(dir_bytes.len() as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+                        encoder.write_all(dir_bytes).map_err(|e| e.to_string())?;
+                        encoder.write_all(&0u64.to_le_bytes()).map_err(|e| e.to_string())?;
+                        toc_entries.push(ArchiveEntryItem {
+                            name: dir_name,
+                            size: 0,
+                            is_dir: true,
+                        });
+                        add_dir(&entry_path, base_parent, encoder, read_buf, depth + 1, toc_entries, artifact_filter)?;
                     }
                 }
             }
@@ -841,10 +910,10 @@ pub fn headless_quick_compress_bay_items(paths: &[&Path], output_path: &Path, is
             if is_compression_cancelled() {
                 return Err("Compression cancelled by user".to_string());
             }
-            if is_excluded_or_temp_artifact(p, Some(output_path), Some(&temp_output)) {
+            if artifact_filter.is_excluded(p) {
                 continue;
             }
-            let parent = p.parent().unwrap_or(p);
+            let (parent, clean_rel) = archive_base_and_rel(p);
             if let Ok(m) = std::fs::symlink_metadata(p) {
                 if m.file_type().is_symlink() {
                     continue;
@@ -852,8 +921,9 @@ pub fn headless_quick_compress_bay_items(paths: &[&Path], output_path: &Path, is
                 if m.is_file() {
                     let mut f = File::open(p).map_err(|e| e.to_string())?;
                     let file_meta = f.metadata().ok();
-                    let file_size = file_meta.map(|m| m.len()).unwrap_or(0);
-                    let filename = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                    let file_size = file_meta.map(|fm| fm.len()).unwrap_or(0);
+                    let filename = lossy_file_name(p)
+                        .ok_or_else(|| format!("Invalid empty filename for '{}'", p.display()))?;
                     let filename_bytes = filename.as_bytes();
 
                     encoder.write_all(&[1u8]).map_err(|e| e.to_string())?; // 1 = file entry
@@ -861,7 +931,7 @@ pub fn headless_quick_compress_bay_items(paths: &[&Path], output_path: &Path, is
                     encoder.write_all(filename_bytes).map_err(|e| e.to_string())?;
                     encoder.write_all(&file_size.to_le_bytes()).map_err(|e| e.to_string())?;
                     toc_entries.push(ArchiveEntryItem {
-                        name: filename.to_string(),
+                        name: filename.clone(),
                         size: file_size,
                         is_dir: false,
                     });
@@ -892,9 +962,6 @@ pub fn headless_quick_compress_bay_items(paths: &[&Path], output_path: &Path, is
                         }
                     }
                 } else if m.is_dir() {
-                    let rel_name = p.strip_prefix(parent).unwrap_or(p);
-                    let rel_str = rel_name.to_string_lossy().replace('\\', "/");
-                    let clean_rel = rel_str.trim_start_matches('/').to_string();
                     if !clean_rel.is_empty() {
                         let dir_name = format!("{}/", clean_rel);
                         let dir_bytes = dir_name.as_bytes();
@@ -908,7 +975,7 @@ pub fn headless_quick_compress_bay_items(paths: &[&Path], output_path: &Path, is
                             is_dir: true,
                         });
                     }
-                    add_dir(p, parent, &mut encoder, &mut read_buf, 0, &mut toc_entries, output_path, &temp_output)?;
+                    add_dir(p, parent, &mut encoder, &mut read_buf, 0, &mut toc_entries, &artifact_filter)?;
                 }
             }
         }
@@ -938,4 +1005,54 @@ pub fn headless_quick_compress_bay_items(paths: &[&Path], output_path: &Path, is
     }
 
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailOnFlushOrFullWriter {
+        written: usize,
+        limit: usize,
+        fail_flush: bool,
+    }
+
+    impl Write for FailOnFlushOrFullWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written + buf.len() > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "simulated disk full",
+                ));
+            }
+            self.written += buf.len();
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated flush failure",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_brotli_error_tracking_writer_propagates_finalize_error() {
+        let sink = FailOnFlushOrFullWriter {
+            written: 0,
+            limit: 4,
+            fail_flush: true,
+        };
+        let tracked = ErrorTrackingWriter::new(sink);
+        let mut encoder = brotli::CompressorWriter::new(tracked, 4096, 4, 22);
+        let _ = encoder.write_all(b"Hello Brotli error tracking payload");
+        let _ = encoder.flush();
+        let tracked_back = encoder.into_inner();
+        let res = tracked_back.into_inner();
+        assert!(res.is_err());
+    }
 }

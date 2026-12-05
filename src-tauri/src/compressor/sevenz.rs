@@ -7,7 +7,10 @@ use sevenz_rust2::{ArchiveWriter, ArchiveEntry, EncoderConfiguration};
 
 use crate::inspector::{safe_atomic_rename, get_optimal_read_slice, get_optimal_write_buffer};
 use super::{is_compression_cancelled, calculate_target_threads, ProgressReader};
-use super::utils::{is_precompressed_file, is_path_excluded, is_excluded_or_temp_artifact};
+use super::utils::{
+    archive_base_and_rel, is_path_excluded, is_precompressed_file, lossy_file_name,
+    make_unique_temp_path, OutputArtifactFilter, MAX_WALK_DEPTH,
+};
 
 pub fn compress_7z(
     files: &[String],
@@ -26,10 +29,8 @@ pub fn compress_7z(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let temp_output = output_path.with_file_name(format!(
-        "{}.baytmp",
-        output_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| "archive.7z".into())
-    ));
+    let temp_output = make_unique_temp_path(output_path, "archive.7z");
+    let artifact_filter = OutputArtifactFilter::new(Some(output_path), Some(&temp_output));
 
     let res = (|| -> Result<(), String> {
         let write_buf_size = get_optimal_write_buffer(&temp_output, 1024 * 1024);
@@ -72,14 +73,18 @@ pub fn compress_7z(
         // Solid archiving heuristic: group compressible text/code/binaries together first,
         // placing high-entropy pre-compressed media at the end.
         let mut ordered_files = files.to_vec();
-        ordered_files.sort_by_key(|f| is_precompressed_file(Path::new(f)));
+        ordered_files.sort_by_cached_key(|f| {
+            std::fs::symlink_metadata(f)
+                .map(|m| !m.file_type().is_symlink() && m.is_file() && is_precompressed_file(Path::new(f)))
+                .unwrap_or(false)
+        });
 
         for file_str in &ordered_files {
             if is_compression_cancelled() {
                 return Err("Compression cancelled by user".to_string());
             }
             let p = Path::new(file_str);
-            if is_excluded_or_temp_artifact(p, Some(output_path), Some(&temp_output)) {
+            if artifact_filter.is_excluded(p) {
                 continue;
             }
             let Ok(root_meta) = std::fs::symlink_metadata(p) else {
@@ -88,21 +93,20 @@ pub fn compress_7z(
             if root_meta.file_type().is_symlink() {
                 continue;
             }
-            let parent = p.parent().unwrap_or(p);
-            let rel_root = p.strip_prefix(parent).unwrap_or(p).to_string_lossy().replace('\\', "/");
-            let clean_root = rel_root.trim_start_matches('/').trim_end_matches('/');
-            if is_path_excluded(clean_root, excluded) {
+            let (parent, clean_root) = archive_base_and_rel(p);
+            if !clean_root.is_empty() && is_path_excluded(&clean_root, excluded) {
                 continue;
             }
 
             if root_meta.is_file() {
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-                let mut entry = ArchiveEntry::from_path(p, name.to_string());
+                let name = lossy_file_name(p)
+                    .ok_or_else(|| format!("Invalid empty filename for '{}'", p.display()))?;
+                let mut entry = ArchiveEntry::from_path(p, name.clone());
                 entry.is_directory = false;
                 entry.has_stream = true;
                 let f = File::open(p).map_err(|e| format!("Failed to open file {:?}: {}", p, e))?;
                 let slice_size = get_optimal_read_slice(p);
-                let prog_reader = ProgressReader::new(f, &mut bytes_processed, total_original, app, &mut last_emit, name, slice_size);
+                let prog_reader = ProgressReader::new(f, &mut bytes_processed, total_original, app, &mut last_emit, &name, slice_size);
                 sz.push_archive_entry(entry, Some(prog_reader))
                     .map_err(|e| format!("7z entry error: {}", e))?;
             } else if root_meta.is_dir() {
@@ -110,7 +114,8 @@ pub fn compress_7z(
                     let mut dir_entry = ArchiveEntry::from_path(p, format!("{}/", clean_root));
                     dir_entry.is_directory = true;
                     dir_entry.has_stream = false;
-                    let _ = sz.push_archive_entry::<&[u8]>(dir_entry, None);
+                    sz.push_archive_entry::<&[u8]>(dir_entry, None)
+                        .map_err(|e| format!("7z directory entry error: {}", e))?;
                 }
 
                 #[allow(clippy::too_many_arguments)]
@@ -124,52 +129,65 @@ pub fn compress_7z(
                     last_emit: &mut Instant,
                     depth: usize,
                     excluded: Option<&std::collections::HashSet<String>>,
-                    output_path: &Path,
-                    temp_path: &Path,
+                    artifact_filter: &OutputArtifactFilter,
                 ) -> Result<(), String> {
-                    if depth > 32 { return Ok(()); }
+                    if depth > MAX_WALK_DEPTH {
+                        return Err(format!(
+                            "Directory nesting exceeds maximum supported depth ({}) at '{}'",
+                            MAX_WALK_DEPTH,
+                            dir.display()
+                        ));
+                    }
                     if let Ok(read_dir) = std::fs::read_dir(dir) {
-                        let mut entries: Vec<_> = read_dir.flatten().collect();
-                        entries.sort_by_key(|e| is_precompressed_file(&e.path()));
-                        for entry in entries {
+                        let mut entries = Vec::new();
+                        for entry in read_dir.flatten() {
                             if is_compression_cancelled() {
                                 return Err("Compression cancelled by user".to_string());
                             }
                             let path = entry.path();
-                            if is_excluded_or_temp_artifact(&path, Some(output_path), Some(temp_path)) {
+                            if artifact_filter.is_excluded(&path) {
+                                continue;
+                            }
+                            let rel = path.strip_prefix(base).unwrap_or(&path);
+                            let clean = rel.to_string_lossy().replace('\\', "/");
+                            let trimmed = clean.trim_start_matches('/').to_string();
+                            if trimmed.is_empty() || is_path_excluded(&trimmed, excluded) {
                                 continue;
                             }
                             if let Ok(m) = std::fs::symlink_metadata(&path) {
                                 if m.file_type().is_symlink() {
                                     continue;
                                 }
-                                let rel = path.strip_prefix(base).unwrap_or(&path);
-                                let clean = rel.to_string_lossy().replace('\\', "/");
-                                let trimmed = clean.trim_start_matches('/');
-                                if trimmed.is_empty() || is_path_excluded(trimmed, excluded) { continue; }
-
-                                if m.is_dir() {
-                                    let mut d_entry = ArchiveEntry::from_path(&path, format!("{}/", trimmed.trim_end_matches('/')));
-                                    d_entry.is_directory = true;
-                                    d_entry.has_stream = false;
-                                    let _ = sz.push_archive_entry::<&[u8]>(d_entry, None);
-                                    add_dir_7z(&path, base, sz, bytes_processed, total_original, app, last_emit, depth + 1, excluded, output_path, temp_path)?;
-                                } else if m.is_file() {
-                                    let mut f_entry = ArchiveEntry::from_path(&path, trimmed.to_string());
-                                    f_entry.is_directory = false;
-                                    f_entry.has_stream = true;
-                                    let f = File::open(&path).map_err(|e| format!("Failed to open file: {}", e))?;
-                                    let slice_size = get_optimal_read_slice(&path);
-                                    let prog_reader = ProgressReader::new(f, bytes_processed, total_original, app, last_emit, trimmed, slice_size);
-                                    sz.push_archive_entry(f_entry, Some(prog_reader))
-                                        .map_err(|e| format!("7z entry error: {}", e))?;
-                                }
+                                entries.push((path, trimmed, m));
+                            }
+                        }
+                        entries.sort_by_cached_key(|(ep, _, m)| m.is_file() && is_precompressed_file(ep));
+                        for (path, trimmed, m) in entries {
+                            if is_compression_cancelled() {
+                                return Err("Compression cancelled by user".to_string());
+                            }
+                            if m.is_dir() {
+                                let mut d_entry = ArchiveEntry::from_path(&path, format!("{}/", trimmed.trim_end_matches('/')));
+                                d_entry.is_directory = true;
+                                d_entry.has_stream = false;
+                                sz.push_archive_entry::<&[u8]>(d_entry, None)
+                                    .map_err(|e| format!("7z directory entry error: {}", e))?;
+                                add_dir_7z(&path, base, sz, bytes_processed, total_original, app, last_emit, depth + 1, excluded, artifact_filter)?;
+                            } else if m.is_file() {
+                                let mut f_entry = ArchiveEntry::from_path(&path, trimmed.clone());
+                                f_entry.is_directory = false;
+                                f_entry.has_stream = true;
+                                let f = File::open(&path).map_err(|e| format!("Failed to open file: {}", e))?;
+                                let slice_size = get_optimal_read_slice(&path);
+                                let prog_reader = ProgressReader::new(f, bytes_processed, total_original, app, last_emit, &trimmed, slice_size);
+                                sz.push_archive_entry(f_entry, Some(prog_reader))
+                                    .map_err(|e| format!("7z entry error: {}", e))?;
                             }
                         }
                     }
                     Ok(())
                 }
-                add_dir_7z(p, parent, &mut sz, &mut bytes_processed, total_original, app, &mut last_emit, 0, excluded, output_path, &temp_output)?;
+                add_dir_7z(p, parent, &mut sz, &mut bytes_processed, total_original, app, &mut last_emit, 0, excluded, &artifact_filter)?;
             }
         }
 
@@ -177,7 +195,8 @@ pub fn compress_7z(
             return Err("Compression cancelled by user".to_string());
         }
 
-        let inner = sz.finish().map_err(|e| format!("7z finalize error: {}", e))?;
+        let mut inner = sz.finish().map_err(|e| format!("7z finalize error: {}", e))?;
+        inner.flush().map_err(|e| format!("7z buffer flush error: {}", e))?;
         drop(inner);
 
         if is_compression_cancelled() {
@@ -202,10 +221,11 @@ pub fn headless_quick_compress_7z(p: &Path, output_path: &Path) -> Result<(), St
 }
 
 pub fn headless_quick_compress_7z_items(paths: &[&Path], output_path: &Path) -> Result<(), String> {
-    let temp_output = output_path.with_file_name(format!(
-        "{}.baytmp",
-        output_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_else(|| "archive.7z".into())
-    ));
+    if is_compression_cancelled() {
+        return Err("Compression cancelled by user".to_string());
+    }
+    let temp_output = make_unique_temp_path(output_path, "archive.7z");
+    let artifact_filter = OutputArtifactFilter::new(Some(output_path), Some(&temp_output));
 
     let res = (|| -> Result<(), String> {
         let write_buf_size = get_optimal_write_buffer(&temp_output, 1024 * 1024);
@@ -230,17 +250,25 @@ pub fn headless_quick_compress_7z_items(paths: &[&Path], output_path: &Path) -> 
             base: &Path,
             sz: &mut ArchiveWriter<W>,
             depth: usize,
-            output_path: &Path,
-            temp_path: &Path,
+            artifact_filter: &OutputArtifactFilter,
         ) -> Result<(), String> {
-            if depth > 32 || is_compression_cancelled() { return Ok(()); }
+            if depth > MAX_WALK_DEPTH {
+                return Err(format!(
+                    "Directory nesting exceeds maximum supported depth ({}) at '{}'",
+                    MAX_WALK_DEPTH,
+                    dir.display()
+                ));
+            }
+            if is_compression_cancelled() {
+                return Err("Compression cancelled by user".to_string());
+            }
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
                     if is_compression_cancelled() {
                         return Err("Compression cancelled by user".to_string());
                     }
                     let path = entry.path();
-                    if is_excluded_or_temp_artifact(&path, Some(output_path), Some(temp_path)) {
+                    if artifact_filter.is_excluded(&path) {
                         continue;
                     }
                     if let Ok(m) = std::fs::symlink_metadata(&path) {
@@ -256,14 +284,16 @@ pub fn headless_quick_compress_7z_items(paths: &[&Path], output_path: &Path) -> 
                             let mut d_entry = ArchiveEntry::from_path(&path, format!("{}/", trimmed.trim_end_matches('/')));
                             d_entry.is_directory = true;
                             d_entry.has_stream = false;
-                            let _ = sz.push_archive_entry::<&[u8]>(d_entry, None);
-                            add_dir_7z_quick(&path, base, sz, depth + 1, output_path, temp_path)?;
+                            sz.push_archive_entry::<&[u8]>(d_entry, None)
+                                .map_err(|e| format!("7z directory entry error: {}", e))?;
+                            add_dir_7z_quick(&path, base, sz, depth + 1, artifact_filter)?;
                         } else if m.is_file() {
                             let mut f_entry = ArchiveEntry::from_path(&path, trimmed.to_string());
                             f_entry.is_directory = false;
                             f_entry.has_stream = true;
                             if let Ok(f) = File::open(&path) {
-                                let _ = sz.push_archive_entry(f_entry, Some(f));
+                                sz.push_archive_entry(f_entry, Some(f))
+                                    .map_err(|e| format!("7z entry error: {}", e))?;
                             }
                         }
                     }
@@ -276,7 +306,7 @@ pub fn headless_quick_compress_7z_items(paths: &[&Path], output_path: &Path) -> 
             if is_compression_cancelled() {
                 return Err("Compression cancelled by user".to_string());
             }
-            if is_excluded_or_temp_artifact(p, Some(output_path), Some(&temp_output)) {
+            if artifact_filter.is_excluded(p) {
                 continue;
             }
             let Ok(root_meta) = std::fs::symlink_metadata(p) else {
@@ -285,25 +315,25 @@ pub fn headless_quick_compress_7z_items(paths: &[&Path], output_path: &Path) -> 
             if root_meta.file_type().is_symlink() {
                 continue;
             }
-            let parent = p.parent().unwrap_or(p);
+            let (parent, clean_root) = archive_base_and_rel(p);
             if root_meta.is_file() {
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-                let mut entry = ArchiveEntry::from_path(p, name.to_string());
+                let name = lossy_file_name(p)
+                    .ok_or_else(|| format!("Invalid empty filename for '{}'", p.display()))?;
+                let mut entry = ArchiveEntry::from_path(p, name);
                 entry.is_directory = false;
                 entry.has_stream = true;
                 let f = File::open(p).map_err(|e| format!("Failed to open file: {}", e))?;
                 sz.push_archive_entry(entry, Some(f))
                     .map_err(|e| format!("7z entry error: {}", e))?;
             } else if root_meta.is_dir() {
-                let rel_root = p.strip_prefix(parent).unwrap_or(p).to_string_lossy().replace('\\', "/");
-                let clean_root = rel_root.trim_start_matches('/').trim_end_matches('/');
                 if !clean_root.is_empty() {
                     let mut dir_entry = ArchiveEntry::from_path(p, format!("{}/", clean_root));
                     dir_entry.is_directory = true;
                     dir_entry.has_stream = false;
-                    let _ = sz.push_archive_entry::<&[u8]>(dir_entry, None);
+                    sz.push_archive_entry::<&[u8]>(dir_entry, None)
+                        .map_err(|e| format!("7z directory entry error: {}", e))?;
                 }
-                add_dir_7z_quick(p, parent, &mut sz, 0, output_path, &temp_output)?;
+                add_dir_7z_quick(p, parent, &mut sz, 0, &artifact_filter)?;
             }
         }
 
@@ -311,7 +341,8 @@ pub fn headless_quick_compress_7z_items(paths: &[&Path], output_path: &Path) -> 
             return Err("Compression cancelled by user".to_string());
         }
 
-        let inner = sz.finish().map_err(|e| format!("7z finalize error: {}", e))?;
+        let mut inner = sz.finish().map_err(|e| format!("7z finalize error: {}", e))?;
+        inner.flush().map_err(|e| format!("7z buffer flush error: {}", e))?;
         drop(inner);
 
         if is_compression_cancelled() {
