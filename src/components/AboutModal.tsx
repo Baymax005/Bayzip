@@ -1,6 +1,6 @@
-import { useEffect } from "react";
 import { APP_VERSION } from "../version";
 import { BayzipLogo } from "./BayzipLogo";
+import { useModalDismiss } from "../hooks/useModalDismiss";
 
 interface AboutModalProps {
   isOpen: boolean;
@@ -8,26 +8,18 @@ interface AboutModalProps {
 }
 
 export function AboutModal({ isOpen, onClose }: AboutModalProps) {
-  // Close on Escape key
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
+  const { handleBackdropClick } = useModalDismiss({ isOpen, onClose });
 
   if (!isOpen) return null;
 
   return (
     <div
-      onClick={onClose}
+      onClick={handleBackdropClick}
       className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn select-none"
     >
       <div
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         className="bg-[#1F1F1F]/95 backdrop-blur-xl border border-[#3A3A3A] rounded-2xl max-w-lg w-full shadow-[0_20px_60px_rgba(0,0,0,0.85),0_0_30px_rgba(96,205,255,0.06)] relative overflow-hidden"
       >

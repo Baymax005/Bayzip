@@ -1,24 +1,19 @@
 import { useState, useEffect, useRef } from "react";
+import { formatBytes } from "../utils/format";
 
-export function formatBytes(bytes: number): string {
-  if (bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(1024));
-  const safeI = Math.min(i, units.length - 1);
-  return `${(bytes / Math.pow(1024, safeI)).toFixed(2)} ${units[safeI]}`;
-}
+export { formatBytes };
 
 export function formatEtaDuration(seconds: number): string {
-  if (seconds <= 0) return "ETA: Finishing...";
-  if (seconds < 60) return `ETA: ${seconds}s`;
+  if (seconds <= 0) return "Finishing...";
+  if (seconds < 60) return `${seconds}s`;
   if (seconds < 3600) {
     const m = Math.floor(seconds / 60);
     const s = seconds % 60;
-    return `ETA: ${m}m ${s}s`;
+    return `${m}m ${s}s`;
   }
   const h = Math.floor(seconds / 3600);
   const m = Math.floor((seconds % 3600) / 60);
-  return `ETA: ${h}h ${m}m`;
+  return `${h}h ${m}m`;
 }
 
 interface DynamicThroughputOptions {
@@ -39,21 +34,25 @@ interface Sample {
   bytes: number;
 }
 
+const IDLE_RESULT: DynamicThroughputResult = {
+  speedText: null,
+  etaText: null,
+  speedBytesPerSec: 0,
+  remainingSeconds: null,
+};
+
 /**
  * High-precision dynamic throughput and real-time countdown ETA hook.
  *
- * Solves the static ETA / stuck progress problem:
- * 1. Independent 200ms tick interval ensures the UI updates smoothly even when I/O pauses or stalls.
- * 2. Sliding window (2.0s) computes real-time instantaneous speed instead of a misleading lifetime average.
- * 3. Exponential moving average (EMA) smooths out spikes and gently decays during disk buffer flushes.
- * 4. Real-time target completion countdown ticks second-by-second (3s -> 2s -> 1s -> Finishing...).
+ * All ref updates and EMA/ETA calculations run inside effects so render stays pure,
+ * and progress resets (e.g. separateArchives moving to the next item) cleanly restart sampling.
  */
 export function useDynamicThroughput({
   isActive,
   bytesProcessed,
   totalBytes,
 }: DynamicThroughputOptions): DynamicThroughputResult {
-  const [, setTick] = useState(0);
+  const [result, setResult] = useState<DynamicThroughputResult>(IDLE_RESULT);
 
   const startTimeRef = useRef<number | null>(null);
   const samplesRef = useRef<Sample[]>([]);
@@ -62,39 +61,30 @@ export function useDynamicThroughput({
   const lastBytesTimeRef = useRef<number>(0);
   const targetCompletionTimeRef = useRef<number | null>(null);
   const lastEtaSecRef = useRef<number | null>(null);
+  const latestBytesRef = useRef<number>(bytesProcessed);
+  const latestTotalRef = useRef<number>(totalBytes);
 
-  // Active 200ms tick timer runs while the operation is active
   useEffect(() => {
-    if (!isActive) {
-      startTimeRef.current = null;
-      samplesRef.current = [];
-      smoothedSpeedRef.current = 0;
-      lastBytesRef.current = 0;
-      lastBytesTimeRef.current = 0;
-      targetCompletionTimeRef.current = null;
-      lastEtaSecRef.current = null;
-      return;
-    }
+    latestTotalRef.current = totalBytes;
+  }, [totalBytes]);
 
-    if (!startTimeRef.current) {
-      const now = Date.now();
+  useEffect(() => {
+    latestBytesRef.current = bytesProcessed;
+    if (!isActive) return;
+
+    const now = Date.now();
+    // Progress restarted (e.g. separateArchives moving to item 2..N)
+    if (startTimeRef.current === null || bytesProcessed < lastBytesRef.current) {
       startTimeRef.current = now;
       lastBytesTimeRef.current = now;
       lastBytesRef.current = bytesProcessed;
       samplesRef.current = [{ time: now, bytes: bytesProcessed }];
+      smoothedSpeedRef.current = 0;
+      targetCompletionTimeRef.current = null;
+      lastEtaSecRef.current = null;
+      setResult(IDLE_RESULT);
+      return;
     }
-
-    const timer = setInterval(() => {
-      setTick((t) => (t + 1) % 1000000);
-    }, 200);
-
-    return () => clearInterval(timer);
-  }, [isActive]);
-
-  // Track progress samples on byte changes
-  useEffect(() => {
-    if (!isActive) return;
-    const now = Date.now();
 
     if (bytesProcessed > lastBytesRef.current) {
       lastBytesRef.current = bytesProcessed;
@@ -107,106 +97,119 @@ export function useDynamicThroughput({
     }
   }, [isActive, bytesProcessed]);
 
-  if (!isActive || bytesProcessed <= 0 || !startTimeRef.current) {
-    return {
-      speedText: null,
-      etaText: null,
-      speedBytesPerSec: 0,
-      remainingSeconds: null,
-    };
-  }
-
-  const now = Date.now();
-  const totalElapsed = (now - startTimeRef.current) / 1000;
-  if (totalElapsed < 0.4) {
-    return {
-      speedText: null,
-      etaText: null,
-      speedBytesPerSec: 0,
-      remainingSeconds: null,
-    };
-  }
-
-  const samples = samplesRef.current;
-  let instantSpeed = 0;
-
-  if (samples.length >= 2) {
-    const oldest = samples[0];
-    const newest = samples[samples.length - 1];
-    const dt = (newest.time - oldest.time) / 1000;
-    const db = newest.bytes - oldest.bytes;
-    if (dt >= 0.25 && db > 0) {
-      instantSpeed = db / dt;
+  useEffect(() => {
+    if (!isActive) {
+      startTimeRef.current = null;
+      samplesRef.current = [];
+      smoothedSpeedRef.current = 0;
+      lastBytesRef.current = 0;
+      lastBytesTimeRef.current = 0;
+      targetCompletionTimeRef.current = null;
+      lastEtaSecRef.current = null;
+      setResult(IDLE_RESULT);
+      return;
     }
-  }
 
-  // Update EMA smoothed speed
-  if (instantSpeed > 0) {
-    if (smoothedSpeedRef.current <= 0) {
-      smoothedSpeedRef.current = instantSpeed;
-    } else {
-      smoothedSpeedRef.current = smoothedSpeedRef.current * 0.65 + instantSpeed * 0.35;
-    }
-  } else if (smoothedSpeedRef.current <= 0 && totalElapsed >= 0.5) {
-    smoothedSpeedRef.current = bytesProcessed / totalElapsed;
-  }
+    const computeAndPublish = () => {
+      const currentBytes = latestBytesRef.current;
+      const currentTotal = latestTotalRef.current;
+      const startTime = startTimeRef.current;
 
-  // Smooth decay if no new bytes arrived in > 500ms (e.g. disk write flush or worker thread join)
-  const idleMs = now - lastBytesTimeRef.current;
-  let activeSpeed = smoothedSpeedRef.current;
-  if (idleMs > 500) {
-    const idleSec = idleMs / 1000;
-    const decay = Math.max(0.08, 1 - (idleSec - 0.5) * 0.35);
-    activeSpeed = smoothedSpeedRef.current * decay;
-  }
-
-  const speedFormatted = activeSpeed > 0 ? `${formatBytes(activeSpeed)}/s` : null;
-
-  // Remaining bytes and dynamic countdown ETA
-  const remainingBytes = Math.max(0, totalBytes - bytesProcessed);
-  let etaFormatted: string | null = null;
-  let remainingSeconds: number | null = null;
-
-  if (remainingBytes <= 0) {
-    etaFormatted = "ETA: Finishing...";
-    remainingSeconds = 0;
-  } else if (activeSpeed > 0) {
-    const rawEtaSec = Math.max(1, Math.round(remainingBytes / activeSpeed));
-
-    if (idleMs <= 500) {
-      // Progress actively flowing: adapt target completion time smoothly
-      const smoothEta =
-        lastEtaSecRef.current === null
-          ? rawEtaSec
-          : Math.round(lastEtaSecRef.current * 0.6 + rawEtaSec * 0.4);
-      targetCompletionTimeRef.current = now + smoothEta * 1000;
-      lastEtaSecRef.current = smoothEta;
-      remainingSeconds = smoothEta;
-    } else {
-      // Progress stalled (e.g. disk flush or final worker sync): actively count down
-      if (targetCompletionTimeRef.current) {
-        const msLeft = targetCompletionTimeRef.current - now;
-        remainingSeconds = Math.round(msLeft / 1000);
-      } else {
-        remainingSeconds = rawEtaSec;
+      if (currentBytes <= 0 || startTime === null) {
+        setResult(IDLE_RESULT);
+        return;
       }
-    }
 
-    if (remainingSeconds <= 0) {
-      etaFormatted = "ETA: Finishing...";
-    } else if (remainingSeconds <= 1 && totalBytes > 0 && bytesProcessed / totalBytes >= 0.7) {
-      etaFormatted = "ETA: Finishing...";
-    } else {
-      etaFormatted = formatEtaDuration(remainingSeconds);
-    }
-  } else {
-    etaFormatted = "ETA: Finishing...";
-  }
+      const now = Date.now();
+      const totalElapsed = (now - startTime) / 1000;
+      if (totalElapsed < 0.4) {
+        setResult(IDLE_RESULT);
+        return;
+      }
 
-  return {
-    speedText: speedFormatted,
-    etaText: etaFormatted,
-    speedBytesPerSec: activeSpeed,
-    remainingSeconds,
-  };
+      const samples = samplesRef.current;
+      let instantSpeed = 0;
+      if (samples.length >= 2) {
+        const oldest = samples[0];
+        const newest = samples[samples.length - 1];
+        const dt = (newest.time - oldest.time) / 1000;
+        const db = newest.bytes - oldest.bytes;
+        if (dt >= 0.25 && db > 0) {
+          instantSpeed = db / dt;
+        }
+      }
+
+      if (instantSpeed > 0) {
+        if (smoothedSpeedRef.current <= 0) {
+          smoothedSpeedRef.current = instantSpeed;
+        } else {
+          smoothedSpeedRef.current = smoothedSpeedRef.current * 0.65 + instantSpeed * 0.35;
+        }
+      } else if (smoothedSpeedRef.current <= 0 && totalElapsed >= 0.5) {
+        smoothedSpeedRef.current = currentBytes / totalElapsed;
+      }
+
+      // Smooth decay if no new bytes arrived in > 500ms (e.g. disk write flush or worker thread join)
+      const idleMs = now - lastBytesTimeRef.current;
+      let activeSpeed = smoothedSpeedRef.current;
+      if (idleMs > 500) {
+        const idleSec = idleMs / 1000;
+        const decay = Math.max(0.08, 1 - (idleSec - 0.5) * 0.35);
+        activeSpeed = smoothedSpeedRef.current * decay;
+      }
+
+      const speedFormatted = activeSpeed > 0 ? `${formatBytes(activeSpeed)}/s` : null;
+
+      let etaFormatted: string | null = null;
+      let remainingSeconds: number | null = null;
+
+      if (currentTotal > 0) {
+        const remainingBytes = Math.max(0, currentTotal - currentBytes);
+        if (remainingBytes <= 0) {
+          etaFormatted = "Finishing...";
+          remainingSeconds = 0;
+        } else if (activeSpeed > 0) {
+          const rawEtaSec = Math.max(1, Math.round(remainingBytes / activeSpeed));
+
+          if (idleMs <= 500) {
+            const smoothEta =
+              lastEtaSecRef.current === null
+                ? rawEtaSec
+                : Math.round(lastEtaSecRef.current * 0.6 + rawEtaSec * 0.4);
+            targetCompletionTimeRef.current = now + smoothEta * 1000;
+            lastEtaSecRef.current = smoothEta;
+            remainingSeconds = smoothEta;
+          } else if (targetCompletionTimeRef.current !== null) {
+            const msLeft = targetCompletionTimeRef.current - now;
+            remainingSeconds = Math.round(msLeft / 1000);
+          } else {
+            remainingSeconds = rawEtaSec;
+          }
+
+          if (remainingSeconds <= 0) {
+            etaFormatted = "Finishing...";
+          } else if (remainingSeconds <= 1 && currentBytes / currentTotal >= 0.7) {
+            etaFormatted = "Finishing...";
+          } else {
+            etaFormatted = formatEtaDuration(remainingSeconds);
+          }
+        } else {
+          etaFormatted = "Finishing...";
+        }
+      }
+
+      setResult({
+        speedText: speedFormatted,
+        etaText: etaFormatted,
+        speedBytesPerSec: activeSpeed,
+        remainingSeconds,
+      });
+    };
+
+    computeAndPublish();
+    const timer = setInterval(computeAndPublish, 200);
+    return () => clearInterval(timer);
+  }, [isActive]);
+
+  return result;
 }

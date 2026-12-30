@@ -13,10 +13,10 @@ interface ResultModalsProps {
 
 function formatElapsed(ms: number): string {
   if (ms < 1000) return `${ms}ms`;
-  const totalSeconds = ms / 1000;
-  if (totalSeconds < 60) return `${totalSeconds.toFixed(1)}s`;
+  if (ms < 59950) return `${(ms / 1000).toFixed(1)}s`;
+  const totalSeconds = Math.round(ms / 1000);
   const minutes = Math.floor(totalSeconds / 60);
-  const remainingSeconds = Math.round(totalSeconds % 60);
+  const remainingSeconds = totalSeconds % 60;
   if (minutes < 60) {
     return remainingSeconds > 0 ? `${minutes}m ${remainingSeconds}s` : `${minutes}m`;
   }
@@ -45,6 +45,13 @@ export function ResultModals({
 
   const compressSpeed = compressResult && compressResult.elapsed_ms > 0
     ? `${formatBytes(compressResult.original_size / (compressResult.elapsed_ms / 1000))}/s`
+    : null;
+
+  const extractedBytesForSpeed = extractResult
+    ? (extractResult.bytes_extracted ?? (archiveInfo?.total_uncompressed_size || archiveInfo?.size || 0))
+    : 0;
+  const extractSpeed = extractResult && extractResult.elapsed_ms > 0 && extractedBytesForSpeed > 0
+    ? `${formatBytes(extractedBytesForSpeed / (extractResult.elapsed_ms / 1000))}/s`
     : null;
 
   return (
@@ -209,12 +216,7 @@ export function ResultModals({
                     <h3 className="text-lg font-semibold text-white">Extraction Complete!</h3>
                     <p className="text-xs text-[#A8A8A8]">
                       Completed in {formatElapsed(extractResult.elapsed_ms)}
-                      {extractResult.elapsed_ms > 0 && ((archiveInfo?.total_uncompressed_size ?? 0) > 0 || (archiveInfo?.size ?? 0) > 0)
-                        ? ` • ${(
-                            ((archiveInfo?.total_uncompressed_size || archiveInfo?.size || 0) / (1024 * 1024)) /
-                            (extractResult.elapsed_ms / 1000)
-                          ).toFixed(1)} MB/s`
-                        : ""}
+                      {extractSpeed ? ` • ${extractSpeed}` : ""}
                     </p>
                   </div>
                 </div>

@@ -361,6 +361,7 @@ fn maybe_emit_7z_progress(
                     percent: pct,
                     current_file: current_file.to_string_lossy().to_string(),
                     bytes_extracted: bytes,
+                    total_bytes: total_expected_bytes,
                 },
             );
         }

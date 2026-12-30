@@ -31,12 +31,14 @@ export interface ExtractProgress {
   percent: number;
   current_file: string;
   bytes_extracted: number;
+  total_bytes?: number;
 }
 
 export interface ExtractResult {
   success: boolean;
   output_directory: string;
   file_count: number;
+  bytes_extracted?: number;
   elapsed_ms: number;
   error?: string;
 }
@@ -46,6 +48,7 @@ export interface ArchiveEntryItem {
   size: number;
   is_dir: boolean;
   leafName?: string;
+  diskPath?: string;
 }
 
 export interface ArchiveEntryPreview {

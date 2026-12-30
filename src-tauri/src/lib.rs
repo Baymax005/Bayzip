@@ -258,13 +258,15 @@ async fn preview_staged_file(path: String) -> Result<ArchiveEntryPreview, String
 }
 
 #[tauri::command]
-fn cancel_compression() {
+fn cancel_compression(app: AppHandle) {
     crate::compressor::cancel_compression_flag();
+    let _ = app.emit("operation_cancelled", "compress");
 }
 
 #[tauri::command]
-fn cancel_extraction() {
+fn cancel_extraction(app: AppHandle) {
     crate::extractor::cancel_extraction_flag();
+    let _ = app.emit("operation_cancelled", "extract");
 }
 
 #[tauri::command]
@@ -281,8 +283,9 @@ async fn test_archive(
 }
 
 #[tauri::command]
-fn cancel_test_archive() {
+fn cancel_test_archive(app: AppHandle) {
     crate::tester::cancel_test_flag();
+    let _ = app.emit("operation_cancelled", "test");
 }
 
 #[tauri::command]
@@ -369,6 +372,7 @@ async fn close_progress_window(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("progress") {
         let _ = window.hide();
     }
+    let _ = app.emit("progress_window_closed", ());
     Ok(())
 }
 

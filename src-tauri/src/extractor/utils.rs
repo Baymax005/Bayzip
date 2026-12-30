@@ -90,6 +90,7 @@ pub fn emit_extract_progress(
                 percent: pct,
                 current_file: current_file.to_string(),
                 bytes_extracted: total_extracted,
+                total_bytes: total_expected_bytes,
             });
         }
     }

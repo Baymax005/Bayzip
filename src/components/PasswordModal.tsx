@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useDraggableModal } from "../hooks/useDraggableModal";
+import { useModalDismiss } from "../hooks/useModalDismiss";
 
 export interface PasswordModalProps {
   isOpen: boolean;
@@ -32,41 +33,27 @@ export function PasswordModal({
 }: PasswordModalProps) {
   const busy = isBusy ?? isExtracting;
   const isUnlockIntent = mode === "unlock" || mode === "preview";
+  const modalRef = useRef<HTMLDivElement>(null);
   const {
     position,
     isDragging,
     handleMouseDown,
     resetPosition,
     isDisplaced,
-  } = useDraggableModal({ isOpen });
+  } = useDraggableModal({ isOpen, modalRef });
+  useModalDismiss({ isOpen, onClose, disabled: busy });
 
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   // Auto-focus input when modal opens
   useEffect(() => {
-    if (isOpen) {
-      setTimeout(() => {
-        inputRef.current?.focus();
-        inputRef.current?.select();
-      }, 50);
-    }
+    if (!isOpen) return;
+    const timer = window.setTimeout(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }, 50);
+    return () => window.clearTimeout(timer);
   }, [isOpen]);
-
-  // Close only on explicit Escape key (clicks outside do NOT dismiss to prevent accidental loss)
-  useEffect(() => {
-    if (!isOpen || busy) return;
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        e.preventDefault();
-        onClose();
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, busy, onClose]);
 
   if (!isOpen) return null;
 
@@ -78,6 +65,9 @@ export function PasswordModal({
       }`}
     >
       <div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         style={{
           transform: `translate(${position.x}px, ${position.y}px)`,

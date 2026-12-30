@@ -1,8 +1,9 @@
-import { useEffect } from "react";
+import { useRef } from "react";
 import { ExtractProgress } from "../types";
 import { formatBytes } from "../utils/format";
 import { useDynamicThroughput } from "../hooks/useDynamicThroughput";
 import { useDraggableModal } from "../hooks/useDraggableModal";
+import { useModalDismiss } from "../hooks/useModalDismiss";
 
 export interface ExtractModalProps {
   isOpen: boolean;
@@ -45,13 +46,19 @@ export function ExtractModal({
   onMinimizeToFooter,
   onDetachToDesktop,
 }: ExtractModalProps) {
+  const modalRef = useRef<HTMLDivElement>(null);
   const {
     position,
     isDragging,
     handleMouseDown,
     resetPosition,
     isDisplaced,
-  } = useDraggableModal({ isOpen });
+  } = useDraggableModal({ isOpen, modalRef });
+  const { handleBackdropClick } = useModalDismiss({
+    isOpen,
+    onClose,
+    disabled: isExtracting,
+  });
 
   const { speedText, etaText } = useDynamicThroughput({
     isActive: isExtracting,
@@ -62,38 +69,25 @@ export function ExtractModal({
   const percent = extractProgress?.percent ?? 0;
   const targetArchiveTitle = archiveName || "Archive";
 
-  // Keyboard shortcut: Escape to dismiss configuration modal
-  useEffect(() => {
-    if (!isOpen || isExtracting) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, isExtracting, onClose]);
-
   if (!isOpen) return null;
 
   return (
     // Scoped strictly inside File Viewer bounds with responsive draggable window positioning
     <div
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !isExtracting) {
-          onClose();
-        }
-      }}
+      onClick={handleBackdropClick}
       className={`absolute inset-0 z-40 flex items-center justify-center p-4 select-none ${
         isDisplaced ? "bg-black/10 pointer-events-none" : "bg-black/30"
       }`}
     >
       <div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         style={{
           transform: `translate(${position.x}px, ${position.y}px)`,
         }}
-        className={`max-w-[420px] w-full bg-[#1C1C1F] rounded-xl border border-[#383842] p-5 shadow-[0_24px_60px_rgba(0,0,0,0.75)] flex flex-col space-y-4 text-xs text-[#F4F4F6] pointer-events-auto transition-shadow ${
+        className={`max-w-[420px] max-h-[calc(100%-1rem)] w-full bg-[#1C1C1F] rounded-xl border border-[#383842] p-5 shadow-[0_24px_60px_rgba(0,0,0,0.75)] flex flex-col overflow-hidden text-xs text-[#F4F4F6] pointer-events-auto transition-shadow ${
           isDragging ? "shadow-[0_25px_70px_rgba(56,189,248,0.25)] cursor-grabbing" : ""
         }`}
       >
@@ -227,7 +221,7 @@ export function ExtractModal({
             {/* 1. Header (Draggable) */}
             <div
               onMouseDown={handleMouseDown}
-              className="flex items-center justify-between pb-2 border-b border-[#2E2E34] cursor-grab active:cursor-grabbing select-none"
+              className="shrink-0 flex items-center justify-between pb-3 border-b border-[#2E2E34] cursor-grab active:cursor-grabbing select-none"
               title="Click and drag to move window"
             >
               <div className="flex items-center space-x-2">
@@ -267,6 +261,8 @@ export function ExtractModal({
               </div>
             </div>
 
+            {/* Scrollable Body */}
+            <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar overscroll-contain py-3.5 pr-0.5 space-y-4">
             {/* 2. Destination Path Row */}
             <div className="space-y-1.5">
               <label className="text-[11px] text-[#9CA3AF] font-medium">Destination Folder</label>
@@ -313,9 +309,10 @@ export function ExtractModal({
                 />
               </label>
             </div>
+            </div>
 
             {/* 4. Modal Footer */}
-            <div className="flex items-center justify-end space-x-2 pt-2 border-t border-[#2E2E34]">
+            <div className="shrink-0 flex items-center justify-end space-x-2 pt-3 border-t border-[#2E2E34]">
               <button
                 type="button"
                 disabled={isExtracting}

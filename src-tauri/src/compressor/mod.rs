@@ -483,7 +483,7 @@ pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<C
             compress_tar(&payload.files, &output_path, &app, total_original, excluded_ref)
         },
         "7z" => {
-            compress_7z(&payload.files, &output_path, payload.slider_value, pwd_ref, &app, total_original, excluded_ref)
+            compress_7z(&payload.files, &output_path, &payload.algorithm, payload.slider_value, pwd_ref, &app, total_original, excluded_ref)
         },
         "bayg" => {
             compress_bay(

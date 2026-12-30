@@ -364,6 +364,7 @@ pub fn extract_archive_sync(
         percent: 100.0,
         current_file: "Completed".into(),
         bytes_extracted: total_final_bytes,
+        total_bytes: total_final_bytes,
     });
 
     let mut final_output_dir = target_folder;
@@ -388,6 +389,7 @@ pub fn extract_archive_sync(
         success: true,
         output_directory: final_output_dir.to_string_lossy().to_string(),
         file_count: extracted_files.len(),
+        bytes_extracted: total_final_bytes,
         elapsed_ms: start_time.elapsed().as_millis() as u64,
         error: None,
     })

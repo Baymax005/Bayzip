@@ -12,9 +12,11 @@ use super::utils::{
     make_unique_temp_path, OutputArtifactFilter, MAX_WALK_DEPTH,
 };
 
+#[allow(clippy::too_many_arguments)]
 pub fn compress_7z(
     files: &[String],
     output_path: &Path,
+    algorithm: &str,
     slider_value: i32,
     password: Option<&str>,
     app: &AppHandle,
@@ -51,20 +53,7 @@ pub fn compress_7z(
 
         let total_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let threads = calculate_target_threads(slider_value, total_cores) as u32;
-        let lzma_level = match slider_value {
-            s if s <= 0 => 1,
-            s if s <= 25 => 2,
-            s if s <= 50 => 3,
-            s if s <= 75 => 5,
-            _ => 9,
-        };
-
-        let lzma2_opt = if threads > 1 {
-            sevenz_rust2::encoder_options::Lzma2Options::from_level_mt(lzma_level, threads, 4 * 1024 * 1024)
-        } else {
-            sevenz_rust2::encoder_options::Lzma2Options::from_level(lzma_level)
-        };
-        methods.push(lzma2_opt.into());
+        methods.push(select_7z_encoder_config(algorithm, slider_value, threads));
         sz.set_content_methods(methods);
 
         let mut bytes_processed: u64 = 0;
@@ -360,4 +349,89 @@ pub fn headless_quick_compress_7z_items(paths: &[&Path], output_path: &Path) -> 
     }
 
     res
+}
+
+pub(crate) fn select_7z_encoder_config(
+    algorithm: &str,
+    slider_value: i32,
+    threads: u32,
+) -> EncoderConfiguration {
+    let level = match slider_value {
+        s if s <= 0 => 1,
+        s if s <= 25 => 2,
+        s if s <= 50 => 3,
+        s if s <= 75 => 5,
+        _ => 9,
+    };
+
+    match algorithm.trim().to_ascii_lowercase().as_str() {
+        "bzip2" => sevenz_rust2::encoder_options::Bzip2Options::from_level(level).into(),
+        "lzma" => sevenz_rust2::encoder_options::LzmaOptions::from_level(level).into(),
+        _ => {
+            if threads > 1 {
+                sevenz_rust2::encoder_options::Lzma2Options::from_level_mt(
+                    level,
+                    threads,
+                    4 * 1024 * 1024,
+                )
+                .into()
+            } else {
+                sevenz_rust2::encoder_options::Lzma2Options::from_level(level).into()
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sevenz_rust2::EncoderMethod;
+
+    #[test]
+    fn test_select_7z_encoder_config_methods() {
+        let lzma2_mt = select_7z_encoder_config("LZMA2", 50, 4);
+        assert_eq!(lzma2_mt.method.id(), EncoderMethod::LZMA2.id());
+
+        let lzma2_st = select_7z_encoder_config("unknown", 0, 1);
+        assert_eq!(lzma2_st.method.id(), EncoderMethod::LZMA2.id());
+
+        let lzma = select_7z_encoder_config("lzma", 75, 4);
+        assert_eq!(lzma.method.id(), EncoderMethod::LZMA.id());
+
+        let bzip2 = select_7z_encoder_config("BZip2", 25, 4);
+        assert_eq!(bzip2.method.id(), EncoderMethod::BZIP2.id());
+    }
+
+    #[test]
+    fn test_7z_algorithm_roundtrip() {
+        let test_dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_7z_algos");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let payload = b"Bayzip 7z algorithm roundtrip test payload! ".repeat(64);
+        let src_file = test_dir.join("sample.txt");
+        std::fs::write(&src_file, &payload).unwrap();
+
+        for algo in ["LZMA2", "LZMA", "BZip2"] {
+            let archive_path = test_dir.join(format!("out_{}.7z", algo.to_lowercase()));
+            let out_dir = test_dir.join(format!("ext_{}", algo.to_lowercase()));
+            std::fs::create_dir_all(&out_dir).unwrap();
+
+            let mut sz = ArchiveWriter::create(&archive_path).unwrap();
+            sz.set_content_methods(vec![select_7z_encoder_config(algo, 25, 1)]);
+            let entry = ArchiveEntry::from_path(&src_file, "sample.txt".to_string());
+            let f = File::open(&src_file).unwrap();
+            sz.push_archive_entry(entry, Some(f)).unwrap();
+            sz.finish().unwrap();
+
+            sevenz_rust2::decompress_file(&archive_path, &out_dir).unwrap();
+            let extracted = std::fs::read(out_dir.join("sample.txt")).unwrap();
+            assert_eq!(extracted, payload, "Roundtrip failed for {}", algo);
+        }
+
+        let _ = std::fs::remove_dir_all(&test_dir);
+    }
 }

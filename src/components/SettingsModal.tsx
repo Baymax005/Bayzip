@@ -1,5 +1,7 @@
-import { useState, useEffect, useRef } from "react";
+import { useRef } from "react";
 import { APP_VERSION } from "../version";
+import { useDraggableModal } from "../hooks/useDraggableModal";
+import { useModalDismiss } from "../hooks/useModalDismiss";
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -16,99 +18,41 @@ export function SettingsModal({
   contextMenuStatus,
   onRegisterContextMenu,
 }: SettingsModalProps) {
-  // Draggable floating window coordinates
-  const [position, setPosition] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const [isDragging, setIsDragging] = useState(false);
-  const dragStartRef = useRef<{ startX: number; startY: number; posX: number; posY: number }>({
-    startX: 0,
-    startY: 0,
-    posX: 0,
-    posY: 0,
-  });
-
-  // Reset to center on open
-  useEffect(() => {
-    if (isOpen) {
-      setPosition({ x: 0, y: 0 });
-    }
-  }, [isOpen]);
-
-  // Close on Escape key
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
-
-  // Global mousemove and mouseup listeners for smooth dragging
-  useEffect(() => {
-    if (!isDragging) return;
-
-    const handleMouseMove = (e: MouseEvent) => {
-      const deltaX = e.clientX - dragStartRef.current.startX;
-      const deltaY = e.clientY - dragStartRef.current.startY;
-      const newX = dragStartRef.current.posX + deltaX;
-      const newY = dragStartRef.current.posY + deltaY;
-
-      // Safe viewport boundary clamping so the modal cannot be dragged off-screen
-      const maxOffsetX = Math.max(0, window.innerWidth / 2 - 120);
-      const maxOffsetY = Math.max(0, window.innerHeight / 2 - 80);
-
-      setPosition({
-        x: Math.max(-maxOffsetX, Math.min(maxOffsetX, newX)),
-        y: Math.max(-maxOffsetY, Math.min(maxOffsetY, newY)),
-      });
-    };
-
-    const handleMouseUp = () => {
-      setIsDragging(false);
-    };
-
-    window.addEventListener("mousemove", handleMouseMove);
-    window.addEventListener("mouseup", handleMouseUp);
-    return () => {
-      window.removeEventListener("mousemove", handleMouseMove);
-      window.removeEventListener("mouseup", handleMouseUp);
-    };
-  }, [isDragging]);
+  const modalRef = useRef<HTMLDivElement>(null);
+  const {
+    position,
+    isDragging,
+    handleMouseDown,
+    resetPosition,
+    isDisplaced,
+  } = useDraggableModal({ isOpen, modalRef });
+  const { handleBackdropClick } = useModalDismiss({ isOpen, onClose });
 
   if (!isOpen) return null;
 
-  const handleMouseDown = (e: React.MouseEvent) => {
-    // Only drag when clicking the header area, not buttons
-    if ((e.target as HTMLElement).closest("button")) return;
-    setIsDragging(true);
-    dragStartRef.current = {
-      startX: e.clientX,
-      startY: e.clientY,
-      posX: position.x,
-      posY: position.y,
-    };
-  };
+  const isStatusError = Boolean(contextMenuStatus && /fail|error/i.test(contextMenuStatus));
 
   return (
     <div
-      onClick={onClose}
+      onClick={handleBackdropClick}
       className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn select-none"
     >
       <div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         style={{
           transform: `translate(${position.x}px, ${position.y}px)`,
         }}
-        className={`bg-[#1F1F1F]/95 backdrop-blur-xl border border-[#3A3A3A] rounded-2xl max-w-lg w-full shadow-[0_20px_60px_rgba(0,0,0,0.85),0_0_30px_rgba(96,205,255,0.06)] relative overflow-hidden transition-shadow ${
+        className={`bg-[#1F1F1F]/95 backdrop-blur-xl border border-[#3A3A3A] rounded-2xl max-w-lg max-h-[calc(100%-1rem)] flex flex-col w-full shadow-[0_20px_60px_rgba(0,0,0,0.85),0_0_30px_rgba(96,205,255,0.06)] relative overflow-hidden transition-shadow ${
           isDragging ? "shadow-[0_25px_70px_rgba(96,205,255,0.18)] cursor-grabbing" : ""
         }`}
       >
         {/* Draggable Titlebar Header */}
         <div
           onMouseDown={handleMouseDown}
-          className="bg-gradient-to-r from-[#262626] to-[#1F1F1F] px-6 py-4 border-b border-[#333333] flex items-center justify-between cursor-grab active:cursor-grabbing select-none"
+          className="shrink-0 bg-gradient-to-r from-[#262626] to-[#1F1F1F] px-6 py-4 border-b border-[#333333] flex items-center justify-between cursor-grab active:cursor-grabbing select-none"
           title="Click and drag to move settings window"
         >
           <div className="flex items-center space-x-2.5">
@@ -131,10 +75,10 @@ export function SettingsModal({
 
           <div className="flex items-center space-x-1.5">
             {/* Reset position button */}
-            {(position.x !== 0 || position.y !== 0) && (
+            {isDisplaced && (
               <button
                 type="button"
-                onClick={() => setPosition({ x: 0, y: 0 })}
+                onClick={resetPosition}
                 className="text-[10px] text-[#A8A8A8] hover:text-white px-2 py-1 rounded bg-[#2A2A2A] hover:bg-[#333333] border border-[#3E3E3E] transition-colors cursor-pointer"
                 title="Reset window to center"
               >
@@ -155,7 +99,7 @@ export function SettingsModal({
         </div>
 
         {/* Modal Body */}
-        <div className="p-6 space-y-5 max-h-[75vh] overflow-y-auto">
+        <div className="flex-1 min-h-0 p-6 space-y-5 overflow-y-auto overscroll-contain custom-scrollbar">
           {/* Windows Explorer Integration Card */}
           <div className="bg-[#1A1A1A] rounded-xl p-4 border border-[#333333] space-y-3.5 shadow-inner">
             <div className="flex justify-between items-center">
@@ -229,10 +173,22 @@ export function SettingsModal({
             </button>
 
             {contextMenuStatus && (
-              <div className="text-[11px] text-emerald-400 bg-emerald-950/40 p-2.5 rounded-lg border border-emerald-900/50 flex items-center space-x-2">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" className="w-4 h-4 shrink-0 text-emerald-400">
-                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" />
-                </svg>
+              <div
+                className={`text-[11px] p-2.5 rounded-lg border flex items-center space-x-2 ${
+                  isStatusError
+                    ? "text-rose-400 bg-rose-950/40 border-rose-900/50"
+                    : "text-emerald-400 bg-emerald-950/40 border-emerald-900/50"
+                }`}
+              >
+                {isStatusError ? (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" className="w-4 h-4 shrink-0 text-rose-400">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" className="w-4 h-4 shrink-0 text-emerald-400">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" />
+                  </svg>
+                )}
                 <span>{contextMenuStatus}</span>
               </div>
             )}
@@ -262,8 +218,8 @@ export function SettingsModal({
         </div>
 
         {/* Footer */}
-        <div className="bg-[#181818] px-6 py-3 border-t border-[#2A2A2A] flex items-center justify-between text-[11px] text-[#7A7A7A]">
-          <span>Bayzip v1.1.5 • Preferences</span>
+        <div className="shrink-0 bg-[#181818] px-6 py-3 border-t border-[#2A2A2A] flex items-center justify-between text-[11px] text-[#7A7A7A]">
+          <span>Bayzip v{APP_VERSION} • Preferences</span>
           <span className="font-mono text-[#888888]">Esc to close</span>
         </div>
       </div>

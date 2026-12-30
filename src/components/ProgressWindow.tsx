@@ -27,7 +27,7 @@ export function ProgressWindow() {
 
   // Update dynamic throughput
   useEffect(() => {
-    if (streamType === "idle" || totalBytes === 0) return;
+    if (streamType === "idle" || bytesProcessed <= 0) return;
 
     const now = Date.now();
     historyRef.current.push({ timestamp: now, bytes: bytesProcessed });
@@ -45,19 +45,23 @@ export function ProgressWindow() {
         const bytesPerSec = deltaBytes / deltaTimeSec;
         setSpeedText(`${formatBytes(bytesPerSec)}/s`);
 
-        const remainingBytes = Math.max(0, totalBytes - bytesProcessed);
-        if (bytesPerSec > 1024 && remainingBytes > 0) {
-          const remainingSec = Math.round(remainingBytes / bytesPerSec);
-          if (remainingSec < 60) {
-            setEtaText(`${remainingSec}s`);
-          } else if (remainingSec < 3600) {
-            const m = Math.floor(remainingSec / 60);
-            const s = remainingSec % 60;
-            setEtaText(`${m}m ${s}s`);
+        if (totalBytes > 0 && bytesPerSec > 1024) {
+          const remainingBytes = Math.max(0, totalBytes - bytesProcessed);
+          if (remainingBytes > 0) {
+            const remainingSec = Math.round(remainingBytes / bytesPerSec);
+            if (remainingSec < 60) {
+              setEtaText(`${remainingSec}s`);
+            } else if (remainingSec < 3600) {
+              const m = Math.floor(remainingSec / 60);
+              const s = remainingSec % 60;
+              setEtaText(`${m}m ${s}s`);
+            } else {
+              const h = Math.floor(remainingSec / 3600);
+              const m = Math.floor((remainingSec % 3600) / 60);
+              setEtaText(`${h}h ${m}m`);
+            }
           } else {
-            const h = Math.floor(remainingSec / 3600);
-            const m = Math.floor((remainingSec % 3600) / 60);
-            setEtaText(`${h}h ${m}m`);
+            setEtaText("Finishing...");
           }
         } else {
           setEtaText("--:--");
@@ -70,6 +74,7 @@ export function ProgressWindow() {
   useEffect(() => {
     let isMounted = true;
     let unlistenReset: (() => void) | undefined;
+    let unlistenCancelled: (() => void) | undefined;
     let unlistenCompress: (() => void) | undefined;
     let unlistenExtract: (() => void) | undefined;
     let unlistenTest: (() => void) | undefined;
@@ -92,6 +97,12 @@ export function ProgressWindow() {
     const setupListeners = async () => {
       const uReset = await listen("progress_window_reset", () => {
         if (!isMounted) return;
+        setStreamType("idle");
+        setTargetName("Active Stream");
+        setPercent(0);
+        setCurrentFile("Initializing stream...");
+        setBytesProcessed(0);
+        setTotalBytes(0);
         setIsCancelling(false);
         lastStreamTypeRef.current = "idle";
         lastPercentRef.current = 0;
@@ -103,6 +114,18 @@ export function ProgressWindow() {
         uReset();
       } else {
         unlistenReset = uReset;
+      }
+
+      const uCancelled = await listen<string>("operation_cancelled", (event) => {
+        if (!isMounted) return;
+        if (lastStreamTypeRef.current === "idle" || event.payload === lastStreamTypeRef.current) {
+          setIsCancelling(true);
+        }
+      });
+      if (!isMounted) {
+        uCancelled();
+      } else {
+        unlistenCancelled = uCancelled;
       }
 
       const uCompress = await listen<CompressProgress>("compress_progress", (event) => {
@@ -129,9 +152,7 @@ export function ProgressWindow() {
         setPercent(event.payload.percent);
         setCurrentFile(event.payload.current_file);
         setBytesProcessed(event.payload.bytes_extracted);
-        if (event.payload.percent > 0) {
-          setTotalBytes(Math.round((event.payload.bytes_extracted / event.payload.percent) * 100));
-        }
+        setTotalBytes(event.payload.total_bytes ?? 0);
         if (event.payload.current_file) {
           const name = event.payload.current_file.split(/[/\\]/).pop();
           if (name) setTargetName(name);
@@ -167,6 +188,7 @@ export function ProgressWindow() {
     return () => {
       isMounted = false;
       if (unlistenReset) unlistenReset();
+      if (unlistenCancelled) unlistenCancelled();
       if (unlistenCompress) unlistenCompress();
       if (unlistenExtract) unlistenExtract();
       if (unlistenTest) unlistenTest();
@@ -350,7 +372,9 @@ export function ProgressWindow() {
           <div className="col-span-2 pt-1 border-t border-[#232328] flex justify-between">
             <span className="text-[#9CA3AF] font-sans text-[10px]">Bytes:</span>
             <span className="text-white font-semibold">
-              {formatBytes(bytesProcessed)} / {formatBytes(totalBytes)}
+              {totalBytes > 0
+                ? `${formatBytes(bytesProcessed)} / ${formatBytes(totalBytes)}`
+                : formatBytes(bytesProcessed)}
             </span>
           </div>
         </div>

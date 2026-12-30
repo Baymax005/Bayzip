@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
+import { useModalDismiss } from "../hooks/useModalDismiss";
 
 export interface AbortConfirmationModalProps {
   isOpen: boolean;
@@ -23,11 +24,28 @@ export function AbortConfirmationModal({
 }: AbortConfirmationModalProps) {
   const [isAborting, setIsAborting] = useState(false);
 
+  // Reset aborting spinner whenever modal opens or closes
+  useEffect(() => {
+    if (!isOpen) {
+      setIsAborting(false);
+    }
+  }, [isOpen]);
+
+  const { handleBackdropClick } = useModalDismiss({
+    isOpen,
+    onClose,
+    disabled: isAborting,
+  });
+
   if (!isOpen) return null;
 
   const handleAbort = async () => {
     setIsAborting(true);
-    await onConfirmAbortAndExit();
+    try {
+      await onConfirmAbortAndExit();
+    } finally {
+      setIsAborting(false);
+    }
   };
 
   const actionVerb =
@@ -46,14 +64,12 @@ export function AbortConfirmationModal({
 
   return (
     <div
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !isAborting) {
-          onClose();
-        }
-      }}
+      onClick={handleBackdropClick}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4 select-none animate-fadeIn"
     >
       <div
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         className="max-w-[440px] w-full bg-[#1C1C1F] border border-[#383842] rounded-xl p-5 shadow-[0_24px_60px_rgba(0,0,0,0.85)] flex flex-col space-y-4 text-xs text-[#F4F4F6]"
       >

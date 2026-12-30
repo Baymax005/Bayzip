@@ -2,6 +2,31 @@
 
 All notable changes, version milestones, security fixes, and performance enhancements across Bayzip are documented in this file.
 
+## [v3.0.5] - 2026-12-30
+### Phase 4 Release — Frontend Races, IPC Contracts & UI Polish
+
+- **Backend IPC Contracts & Safe SVG Preview (`HIGH-14`, `MED-12`, `MED-20`, `LOW-5`)**:
+  - Wired the `.7z` algorithm selector (`LZMA2`, `LZMA`, `BZip2`) in `src-tauri/src/compressor/sevenz.rs` (`select_7z_encoder_config`) and `compressor/mod.rs` with unit and round-trip tests.
+  - Moved `"svg"` from `IMAGE_EXTS` to `TEXT_CODE_EXTS` in `inspector/preview.rs` so archived and staged SVGs display as read-only XML text with a security notice instead of `data:image/svg+xml;base64,...`.
+  - Added `total_bytes` to `ExtractProgress` and `bytes_extracted` to `ExtractResponse` (`types.rs`, `extractor/{mod,utils,zip,sevenz}.rs`), and emitted `operation_cancelled` and `progress_window_closed` events in `lib.rs` for cross-window HUD sync.
+- **Shared Frontend Utilities & Hooks (`HIGH-14`, `MED-18`, `MED-19`, `MED-22..24`)**:
+  - Hardened `formatBytes` (`src/utils/format.ts`) for non-finite, zero, and sub-byte values; added `getParentDirectory` and `joinExtractSubfolder` (`src/utils/archive.ts`) so Windows drive roots and empty destinations never produce `"D:"` or `"/stem"`.
+  - Refactored `useDynamicThroughput.ts` to keep rendering pure, reuse `formatBytes`, eliminate duplicate `"ETA: "` prefixes, and reset sampling on progress restarts (`separateArchives`).
+  - Enhanced `useDraggableModal.ts` with `modalRef`-aware viewport clamping, resize re-clamping, and `blur`/`Escape`/unmount listener cleanup.
+  - Converted `useModalDismiss.ts` into a LIFO modal stack so `Escape` dismisses only the topmost unlocked modal and never cascades through stacked dialogs.
+- **Core `App.tsx` Concurrency, IPC Sync & State Hygiene (`HIGH-14`, `MED-13..15`, `MED-17`, `MED-20..22`, `LOW-5`)**:
+  - Added `isMounted` guard on `onCloseRequested`, monotonic request IDs on `selectArchive`, `handlePasswordSubmit`, and `handlePreviewEntry`, drag-and-drop guarding during open modals/operations, and cleanup for the 5s `handleInPlaceTest` reset timer.
+  - Awaited active Rust operation completion (capped at 1.5s) before `exit_app`, synced `smartMediaBypass` across windows via `smart_media_bypass_changed`, tracked `operation_cancelled` / `progress_window_closed`, stopped the `separateArchives` loop on cancel, and cleared plaintext `compressPassword` / rejected `extractPassword` across completion, error, cancel, and clear paths.
+  - Fixed `CompressModal` auto-fill to only trigger when `selectedFiles[0]` changes, eliminated staged basename collisions / `N²` duplicates via per-path `diskPath` mapping, passed excluded-adjusted `expectedSize` during extraction, and wired advertised `Ctrl+O`, `Ctrl+N`, and `Ctrl+T` shortcuts.
+- **Modals, Tree Inspector & Standalone Windows (`HIGH-14`, `MED-16`, `MED-20`, `MED-23`, `MED-24`, `LOW-5`)**:
+  - Added `disableShortcuts` / `hasOpenModal()` guards and `diskPath`-aware keys/selection in `ArchiveTreeInspector.tsx`.
+  - Capped `WINDOWS_ICON_CACHE` at 512 entries, skipped OS icon lookup for restricted types, and cleared stale icons on extension change in `FileFormatIcon.tsx`.
+  - Fixed `FilePreviewModal.tsx` (Wrap/Copy on restricted scripts, Windows `\` leaf names, copy timer cleanup), `ResultModals.tsx` (`"1m 60s"` rounding, `bytes_extracted`-based extraction speed), `CompressModal.tsx` / `ExtractModal.tsx` / `SettingsModal.tsx` (constrained scrollable layout at `800×700`, `v{APP_VERSION}` footer, rose error styling), `AbortConfirmationModal.tsx` (`isAborting` reset + `Escape`), `SettingsWindow.tsx` (`smart_media_bypass_changed` sync + rose error styling), `ProgressWindow.tsx` (full reset, cancel sync, real `total_bytes`), and `MiniExtractWindow.tsx` (drive-root helpers, awaited cancel exit, rounded percent, timer cleanup).
+
+### Verification
+- Verified **125/125 automated workspace unit tests passing** (`122` in `bayzip_lib` + `3` in `bayzip_shell`, adding **3 new tests #123–#125**).
+- Verified `cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings` (`0` warnings/errors), `npm run build` (`tsc && vite build`), and `npx tsc --noEmit` (`0` errors).
+
 ## [v3.0.4] - 2026-12-05
 ### Phase 3 Release — Backend Compression, Inspection, Shell & Registry Hardening
 

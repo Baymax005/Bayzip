@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { APP_VERSION } from "../version";
 
@@ -10,13 +11,34 @@ export function SettingsWindow() {
   const [smartMediaBypass, setSmartMediaBypass] = useState<boolean>(true);
 
   useEffect(() => {
+    let isMounted = true;
+    let unlistenBypass: (() => void) | undefined;
+
     invoke<boolean>("get_background_priority_shield")
-      .then((val) => setBackgroundShield(val))
+      .then((val) => {
+        if (isMounted) setBackgroundShield(val);
+      })
       .catch((err) => console.error("Error reading priority shield:", err));
 
     invoke<boolean>("get_smart_media_bypass")
-      .then((val) => setSmartMediaBypass(val))
+      .then((val) => {
+        if (isMounted) setSmartMediaBypass(val);
+      })
       .catch((err) => console.error("Error reading smart media bypass:", err));
+
+    listen<boolean>("smart_media_bypass_changed", (event) => {
+      if (isMounted) setSmartMediaBypass(event.payload);
+    })
+      .then((fn) => {
+        if (isMounted) unlistenBypass = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    return () => {
+      isMounted = false;
+      if (unlistenBypass) unlistenBypass();
+    };
   }, []);
 
   const handleToggleBackgroundShield = async () => {
@@ -188,7 +210,9 @@ export function SettingsWindow() {
           <div className="pt-2 border-t border-[#2C2C2C] flex items-center justify-between">
             <div className="text-[11px] text-[#7A7A7A]">
               {contextMenuStatus ? (
-                <span className="text-[#60CDFF] font-medium">{contextMenuStatus}</span>
+                <span className={/fail|error/i.test(contextMenuStatus) ? "text-rose-400 font-medium" : "text-[#60CDFF] font-medium"}>
+                  {contextMenuStatus}
+                </span>
               ) : (
                 <span>Synced with current Windows user session</span>
               )}

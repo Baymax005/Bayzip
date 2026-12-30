@@ -1,10 +1,29 @@
 import React, { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-// In-memory frontend cache for native Windows Shell extracted icons (base64 data URLs)
+// Bounded in-memory frontend cache for native Windows Shell extracted icons (base64 data URLs)
+const MAX_ICON_CACHE_SIZE = 512;
 const WINDOWS_ICON_CACHE = new Map<string, string>();
 const PENDING_REQUESTS = new Set<string>();
 const LISTENERS = new Set<() => void>();
+
+const RESTRICTED_ICON_EXTS = new Set([
+  "exe", "bat", "cmd", "msi", "dll", "sys", "com", "scr", "vbs", "ps1",
+  "pif", "cpl", "hta", "drv", "ocx", "vbe", "wsf", "wsh", "reg"
+]);
+
+function setCachedIcon(ext: string, dataUrl: string) {
+  const key = ext.toLowerCase();
+  if (WINDOWS_ICON_CACHE.has(key)) {
+    WINDOWS_ICON_CACHE.delete(key);
+  } else if (WINDOWS_ICON_CACHE.size >= MAX_ICON_CACHE_SIZE) {
+    const oldestKey = WINDOWS_ICON_CACHE.keys().next().value;
+    if (oldestKey !== undefined) {
+      WINDOWS_ICON_CACHE.delete(oldestKey);
+    }
+  }
+  WINDOWS_ICON_CACHE.set(key, dataUrl);
+}
 
 function notifyListeners() {
   LISTENERS.forEach((fn) => fn());
@@ -21,7 +40,13 @@ export function prefetchFileIcons(fileNamesOrExts: string[]) {
       const dotIndex = baseName.lastIndexOf(".");
       return dotIndex !== -1 ? baseName.slice(dotIndex + 1).toLowerCase() : "";
     })
-    .filter((ext) => ext && !WINDOWS_ICON_CACHE.has(ext) && !PENDING_REQUESTS.has(ext));
+    .filter(
+      (ext) =>
+        ext &&
+        !RESTRICTED_ICON_EXTS.has(ext) &&
+        !WINDOWS_ICON_CACHE.has(ext) &&
+        !PENDING_REQUESTS.has(ext)
+    );
 
   if (missing.length === 0) return;
 
@@ -33,7 +58,7 @@ export function prefetchFileIcons(fileNamesOrExts: string[]) {
       let updated = false;
       for (const [ext, dataUrl] of Object.entries(icons)) {
         if (dataUrl) {
-          WINDOWS_ICON_CACHE.set(ext.toLowerCase(), dataUrl);
+          setCachedIcon(ext, dataUrl);
           updated = true;
         }
       }
@@ -177,21 +202,30 @@ export const FileFormatIcon: React.FC<FileFormatIconProps> = ({
   const baseName = clean.split(/[/\\]/).pop() || clean;
   const dotIndex = baseName.lastIndexOf(".");
   const ext = dotIndex !== -1 ? baseName.slice(dotIndex + 1).toLowerCase() : "";
+  const cat = category || getFileCategory(fileName);
+  const isRestricted = category === "restricted" || cat === "restricted" || (Boolean(ext) && RESTRICTED_ICON_EXTS.has(ext));
 
   const [winIcon, setWinIcon] = useState<string | null>(() => {
-    return ext ? WINDOWS_ICON_CACHE.get(ext) || null : null;
+    return ext && !isRestricted ? WINDOWS_ICON_CACHE.get(ext) || null : null;
   });
 
   useEffect(() => {
-    if (!ext) return;
+    if (!ext || isRestricted) {
+      setWinIcon(null);
+      return;
+    }
 
     if (WINDOWS_ICON_CACHE.has(ext)) {
       setWinIcon(WINDOWS_ICON_CACHE.get(ext)!);
       return;
     }
 
+    // Clear previous extension's icon immediately to avoid stale icon flashes
+    setWinIcon(null);
+
+    let active = true;
     const onUpdate = () => {
-      if (WINDOWS_ICON_CACHE.has(ext)) {
+      if (active && WINDOWS_ICON_CACHE.has(ext)) {
         setWinIcon(WINDOWS_ICON_CACHE.get(ext)!);
       }
     };
@@ -202,8 +236,10 @@ export const FileFormatIcon: React.FC<FileFormatIconProps> = ({
       invoke<string | null>("get_file_icon", { extension: ext })
         .then((iconUrl) => {
           if (iconUrl) {
-            WINDOWS_ICON_CACHE.set(ext, iconUrl);
-            setWinIcon(iconUrl);
+            setCachedIcon(ext, iconUrl);
+            if (active) {
+              setWinIcon(iconUrl);
+            }
             notifyListeners();
           }
         })
@@ -214,12 +250,13 @@ export const FileFormatIcon: React.FC<FileFormatIconProps> = ({
     }
 
     return () => {
+      active = false;
       LISTENERS.delete(onUpdate);
     };
-  }, [ext]);
+  }, [ext, isRestricted]);
 
   // If native Windows Shell icon is available, render the authentic OS icon!
-  if (winIcon) {
+  if (winIcon && !isRestricted) {
     const sizeClasses =
       size === "md"
         ? "w-6 h-6 shrink-0 object-contain"
@@ -239,8 +276,6 @@ export const FileFormatIcon: React.FC<FileFormatIconProps> = ({
       />
     );
   }
-
-  const cat = category || getFileCategory(fileName);
 
   // Large / Hero View (Used for Preview modal centers & detailed cards)
   if (size === "lg" || size === "xl") {

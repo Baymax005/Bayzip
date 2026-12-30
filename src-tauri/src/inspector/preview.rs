@@ -24,11 +24,11 @@ pub const RESTRICTED_SCRIPT_EXTS: &[&str] = &[
 ];
 
 pub const IMAGE_EXTS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svg"
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"
 ];
 
 pub const TEXT_CODE_EXTS: &[&str] = &[
-    "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "html", "htm",
+    "txt", "md", "markdown", "json", "yaml", "yml", "toml", "xml", "svg", "html", "htm",
     "css", "scss", "sass", "less", "js", "mjs", "cjs", "ts", "mts", "cts", "jsx",
     "tsx", "rs", "c", "cpp", "cc", "cxx", "h", "hpp", "cs", "go", "py", "rb", "php",
     "java", "kt", "kts", "swift", "sh", "bash", "zsh", "csv", "tsv", "log", "ini",
@@ -109,7 +109,6 @@ pub fn preview_archive_entry_sync(
             "gif" => "image/gif",
             "bmp" => "image/bmp",
             "ico" => "image/x-icon",
-            "svg" => "image/svg+xml",
             _ => "image/png",
         };
         let data_url = format!("data:{};base64,{}", mime, base64_encode(&bytes));
@@ -129,11 +128,23 @@ pub fn preview_archive_entry_sync(
     let is_valid_utf8 = is_likely_utf8_text(&bytes);
 
     if is_text_ext || is_valid_utf8 {
+        let svg_warning = if ext == "svg" {
+            Some("SVG Vector Source: Displayed as read-only XML text to prevent active SVG script/resource execution.")
+        } else {
+            None
+        };
         let (content_str, warning) = if bytes.len() > 1_000_000 {
             let truncated = String::from_utf8_lossy(&bytes[..1_000_000]).to_string();
-            (truncated, Some("Preview truncated to 1 MB for high performance.".to_string()))
+            let msg = match svg_warning {
+                Some(sw) => format!("{} Preview truncated to 1 MB for high performance.", sw),
+                None => "Preview truncated to 1 MB for high performance.".to_string(),
+            };
+            (truncated, Some(msg))
         } else {
-            (String::from_utf8_lossy(&bytes).to_string(), None)
+            (
+                String::from_utf8_lossy(&bytes).to_string(),
+                svg_warning.map(str::to_string),
+            )
         };
 
         return Ok(ArchiveEntryPreview {
@@ -212,7 +223,6 @@ pub fn preview_staged_file_sync(file_path: &str) -> Result<ArchiveEntryPreview, 
             "gif" => "image/gif",
             "bmp" => "image/bmp",
             "ico" => "image/x-icon",
-            "svg" => "image/svg+xml",
             _ => "image/png",
         };
         let data_url = format!("data:{};base64,{}", mime, base64_encode(&bytes));
@@ -232,11 +242,23 @@ pub fn preview_staged_file_sync(file_path: &str) -> Result<ArchiveEntryPreview, 
     let is_valid_utf8 = is_likely_utf8_text(&bytes);
 
     if is_text_ext || is_valid_utf8 {
+        let svg_warning = if ext == "svg" {
+            Some("SVG Vector Source: Displayed as read-only XML text to prevent active SVG script/resource execution.")
+        } else {
+            None
+        };
         let (content_str, warning) = if bytes.len() > 1_000_000 {
             let truncated = String::from_utf8_lossy(&bytes[..1_000_000]).to_string();
-            (truncated, Some("Preview truncated to 1 MB for high performance.".to_string()))
+            let msg = match svg_warning {
+                Some(sw) => format!("{} Preview truncated to 1 MB for high performance.", sw),
+                None => "Preview truncated to 1 MB for high performance.".to_string(),
+            };
+            (truncated, Some(msg))
         } else {
-            (String::from_utf8_lossy(&bytes).to_string(), None)
+            (
+                String::from_utf8_lossy(&bytes).to_string(),
+                svg_warning.map(str::to_string),
+            )
         };
 
         return Ok(ArchiveEntryPreview {
@@ -307,5 +329,29 @@ mod tests {
         assert!(is_likely_utf8_text(&s[..s.len() - 1]));
         assert!(!is_likely_utf8_text(b"ELF\x00binary"));
         assert!(!is_likely_utf8_text(&[0xff, 0xfe, 0x00, 0x41]));
+    }
+
+    #[test]
+    fn test_svg_preview_returns_read_only_text() {
+        let test_dir = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_svg_preview");
+        let _ = std::fs::remove_dir_all(&test_dir);
+        std::fs::create_dir_all(&test_dir).unwrap();
+
+        let svg_path = test_dir.join("icon.svg");
+        let svg_body = r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
+        std::fs::write(&svg_path, svg_body).unwrap();
+
+        let preview = preview_staged_file_sync(&svg_path.to_string_lossy()).unwrap();
+        assert_eq!(preview.preview_type, "text");
+        assert_eq!(preview.mime_type.as_deref(), Some("text/plain"));
+        let content = preview.content.unwrap();
+        assert!(!content.starts_with("data:image/svg+xml"));
+        assert!(content.contains("<script>alert(1)</script>"));
+        assert!(preview.warning.unwrap_or_default().contains("SVG"));
+
+        let _ = std::fs::remove_dir_all(&test_dir);
     }
 }

@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { BayzipLogo } from "./BayzipLogo";
 import { formatBytes } from "../utils/format";
-import { getArchiveStemName } from "../utils/archive";
+import { getArchiveStemName, getParentDirectory, joinExtractSubfolder } from "../utils/archive";
 import { ArchiveInfo, ExtractProgress, ExtractResult, StartupCommand } from "../types";
 import { APP_VERSION } from "../version";
 
@@ -38,10 +38,27 @@ export function MiniExtractWindow() {
   const [outputDirectory, setOutputDirectory] = useState<string>("");
 
   const historyRef = useRef<{ timestamp: number; bytes: number }[]>([]);
+  const activeExtractPromiseRef = useRef<Promise<unknown> | null>(null);
+  const autoExitTimerRef = useRef<number | null>(null);
+  const isExitingRef = useRef<boolean>(false);
+  const expectedSizeRef = useRef<number>(0);
+
+  useEffect(() => {
+    expectedSizeRef.current = expectedSize ?? 0;
+  }, [expectedSize]);
+
+  useEffect(() => {
+    return () => {
+      if (autoExitTimerRef.current !== null) {
+        window.clearTimeout(autoExitTimerRef.current);
+        autoExitTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Calculate dynamic throughput
   useEffect(() => {
-    if (state !== "extracting" || totalBytes === 0) return;
+    if (state !== "extracting" || bytesExtracted <= 0) return;
 
     const now = Date.now();
     historyRef.current.push({ timestamp: now, bytes: bytesExtracted });
@@ -58,19 +75,23 @@ export function MiniExtractWindow() {
         const bytesPerSec = deltaBytes / deltaTimeSec;
         setSpeedText(`${formatBytes(bytesPerSec)}/s`);
 
-        const remainingBytes = Math.max(0, totalBytes - bytesExtracted);
-        if (bytesPerSec > 1024 && remainingBytes > 0) {
-          const remainingSec = Math.round(remainingBytes / bytesPerSec);
-          if (remainingSec < 60) {
-            setEtaText(`${remainingSec}s`);
-          } else if (remainingSec < 3600) {
-            const m = Math.floor(remainingSec / 60);
-            const s = remainingSec % 60;
-            setEtaText(`${m}m ${s}s`);
+        if (totalBytes > 0 && bytesPerSec > 1024) {
+          const remainingBytes = Math.max(0, totalBytes - bytesExtracted);
+          if (remainingBytes > 0) {
+            const remainingSec = Math.round(remainingBytes / bytesPerSec);
+            if (remainingSec < 60) {
+              setEtaText(`${remainingSec}s`);
+            } else if (remainingSec < 3600) {
+              const m = Math.floor(remainingSec / 60);
+              const s = remainingSec % 60;
+              setEtaText(`${m}m ${s}s`);
+            } else {
+              const h = Math.floor(remainingSec / 3600);
+              const m = Math.floor((remainingSec % 3600) / 60);
+              setEtaText(`${h}h ${m}m`);
+            }
           } else {
-            const h = Math.floor(remainingSec / 3600);
-            const m = Math.floor((remainingSec % 3600) / 60);
-            setEtaText(`${h}h ${m}m`);
+            setEtaText("Finishing...");
           }
         } else {
           setEtaText("--:--");
@@ -90,9 +111,8 @@ export function MiniExtractWindow() {
         setPercent(event.payload.percent);
         setCurrentFile(event.payload.current_file || "Extracting...");
         setBytesExtracted(event.payload.bytes_extracted);
-        if (event.payload.percent > 0) {
-          setTotalBytes(Math.round((event.payload.bytes_extracted / event.payload.percent) * 100));
-        }
+        const reportedTotal = event.payload.total_bytes ?? 0;
+        setTotalBytes(reportedTotal > 0 ? reportedTotal : expectedSizeRef.current);
       });
       if (!isMounted) {
         u();
@@ -121,7 +141,7 @@ export function MiniExtractWindow() {
     setArchiveFilename(fname);
     setQueueIndex(idx);
 
-    const parent = target.replace(/[/\\][^/\\]+$/, "") || ".";
+    const parent = getParentDirectory(target);
     setDestination(parent);
     setPassword("");
     setErrorMessage(null);
@@ -205,12 +225,12 @@ export function MiniExtractWindow() {
 
   // Auto-focus input when in password mode
   useEffect(() => {
-    if (state === "password") {
-      setTimeout(() => {
-        inputRef.current?.focus();
-        inputRef.current?.select();
-      }, 60);
-    }
+    if (state !== "password") return;
+    const timer = window.setTimeout(() => {
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }, 60);
+    return () => window.clearTimeout(timer);
   }, [state]);
 
   // Main extraction routine
@@ -236,18 +256,20 @@ export function MiniExtractWindow() {
     let finalDest = targetDest;
     if (subfolder) {
       const stem = getArchiveStemName(targetArchive.split(/[/\\]/).pop() || "archive");
-      const cleanDest = targetDest.replace(/[/\\]+$/, "");
-      finalDest = `${cleanDest}/${stem}`;
+      finalDest = joinExtractSubfolder(targetDest, stem);
     }
 
     try {
-      const res = await invoke<ExtractResult>("extract_archive", {
+      const extractPromise = invoke<ExtractResult>("extract_archive", {
         archivePath: targetArchive,
         destination: finalDest,
         password: pwd && pwd.trim() ? pwd.trim() : undefined,
         expectedSize: size || expectedSize,
         extractToSubfolder: subfolder,
       });
+      activeExtractPromiseRef.current = extractPromise;
+      const res = await extractPromise;
+      activeExtractPromiseRef.current = null;
 
       setOutputDirectory(res.output_directory);
       setPassword("");
@@ -264,11 +286,16 @@ export function MiniExtractWindow() {
         revealItemInDir(res.output_directory).catch(() => {});
       }
 
-      // Automatically exit after a smooth 1s confirmation
-      setTimeout(() => {
+      // Automatically exit after a smooth 1.1s confirmation
+      if (autoExitTimerRef.current !== null) {
+        window.clearTimeout(autoExitTimerRef.current);
+      }
+      autoExitTimerRef.current = window.setTimeout(() => {
+        autoExitTimerRef.current = null;
         handleExit();
       }, 1100);
     } catch (err) {
+      activeExtractPromiseRef.current = null;
       console.error("Mini extract error:", err);
       const errStr = String(err);
       if (/cancel+ed/i.test(errStr)) {
@@ -305,11 +332,26 @@ export function MiniExtractWindow() {
       } catch (e) {
         console.error("Cancel extraction error:", e);
       }
+      const pending = activeExtractPromiseRef.current;
+      if (pending) {
+        await Promise.race([
+          pending.catch(() => {}),
+          new Promise((r) => setTimeout(r, 1500)),
+        ]);
+      } else {
+        await new Promise((r) => setTimeout(r, 350));
+      }
     }
     handleExit();
   };
 
   const handleExit = async () => {
+    if (isExitingRef.current) return;
+    isExitingRef.current = true;
+    if (autoExitTimerRef.current !== null) {
+      window.clearTimeout(autoExitTimerRef.current);
+      autoExitTimerRef.current = null;
+    }
     try {
       await invoke("exit_app");
     } catch {
@@ -490,7 +532,7 @@ export function MiniExtractWindow() {
                 </span>
               </div>
               <div className="text-xs font-bold font-mono text-[#38BDF8] shrink-0">
-                {percent}%
+                {Math.round(percent)}%
               </div>
             </div>
 

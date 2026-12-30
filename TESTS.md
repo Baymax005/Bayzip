@@ -1,9 +1,9 @@
 # 🧪 Bayzip Automated Test Suite & Quality Report
 
 <p align="center">
-  <img src="https://img.shields.io/badge/tests-122%2F122%20passing-success?style=flat-square&logo=checkmarx&logoColor=white" alt="122/122 Automated Tests Passing" />
+  <img src="https://img.shields.io/badge/tests-125%2F125%20passing-success?style=flat-square&logo=checkmarx&logoColor=white" alt="125/125 Automated Tests Passing" />
   <img src="https://img.shields.io/badge/typecheck-0%20errors-0078D6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 0 Errors" />
-  <img src="https://img.shields.io/badge/duration-8.59s-F59E0B?style=flat-square&logo=speedtest&logoColor=white" alt="Execution Time 8.59s" />
+  <img src="https://img.shields.io/badge/duration-9.01s-F59E0B?style=flat-square&logo=speedtest&logoColor=white" alt="Execution Time 9.01s" />
   <img src="https://img.shields.io/badge/coverage-100%25%20Passing-10B981?style=flat-square&logo=shield&logoColor=white" alt="100% Passing" />
   <img src="https://img.shields.io/badge/audit-60%2F60%20verified-8B5CF6?style=flat-square&logo=target&logoColor=white" alt="60/60 Audit Findings Verified" />
 </p>
@@ -24,7 +24,7 @@ Bayzip enforces strict automated regression and security testing across all cont
 
 ---
 
-## 📊 Automated Test Matrix (122 Unit Tests)
+## 📊 Automated Test Matrix (125 Unit Tests)
 
 | # | Test Module | Test Name | Purpose & Security Verification | Status |
 |---|---|---|---|:---:|
@@ -150,6 +150,9 @@ Bayzip enforces strict automated regression and security testing across all cont
 | 120 | `bayzip_shell` | `test_is_supported_archive_path_checks_ext_and_rejects_dir` | Verifies extension-first archive detection, `.tzst`/`.tbz2` parity, and directory rejection (`MED-07`). | `PASSED` |
 | 121 | `bayzip_shell` | `test_enum_skip_and_next_atomicity_and_s_false_contract` | Verifies atomic `IEnumExplorerCommand` `Skip`/`Next` cursor transitions and `S_FALSE` COM ABI return semantics (`MED-07`). | `PASSED` |
 | 122 | `lib` | `test_parse_cli_args_double_dash_preserves_flag_like_filenames` | Verifies `--` end-of-options parsing preserves flag-prefixed file arguments (`MED-05`). | `PASSED` |
+| 123 | `compressor::sevenz` | `test_select_7z_encoder_config_methods` | Verifies `.7z` algorithm selector maps `LZMA2`, `LZMA`, `BZip2`, and fallback values to distinct `EncoderMethod` configurations (`HIGH-14`). | `PASSED` |
+| 124 | `compressor::sevenz` | `test_7z_algorithm_roundtrip` | Verifies end-to-end `.7z` compress/decompress round-trip integrity across `LZMA2`, `LZMA`, and `BZip2` (`HIGH-14`). | `PASSED` |
+| 125 | `inspector::preview` | `test_svg_preview_returns_read_only_text` | Verifies `.svg` files containing `<script>` tags preview as read-only `text/plain` XML with a security warning instead of `data:image/svg+xml` (`MED-12`). | `PASSED` |
 
 ---
 
@@ -157,7 +160,9 @@ Bayzip enforces strict automated regression and security testing across all cont
 
 ### Backend Rust Test Suite (`cargo test --manifest-path src-tauri/Cargo.toml --workspace --lib`)
 ```text
-running 119 tests
+running 122 tests
+test compressor::sevenz::tests::test_7z_algorithm_roundtrip ... ok
+test compressor::sevenz::tests::test_select_7z_encoder_config_methods ... ok
 test compressor::tests::test_calculate_target_threads_scaling ... ok
 test compressor::tests::test_is_gamer_preset_normalization ... ok
 test compressor::tests::test_should_remove_output_after_cancel_preserves_existing_file ... ok
@@ -231,6 +236,7 @@ test inspector::icon::tests::test_bounded_icon_cache_eviction_cap ... ok
 test inspector::icon::tests::test_encode_rgba_to_png_overflow_guard ... ok
 test inspector::preview::tests::test_extract_entry_ext ... ok
 test inspector::preview::tests::test_is_likely_utf8_text ... ok
+test inspector::preview::tests::test_svg_preview_returns_read_only_text ... ok
 test inspector::rar::tests::test_parse_bsdtar_verbose_line_locale_and_hostname_safe ... ok
 test crypto::tests::test_chunked_aes_v4_rejects_midstream_truncation_and_flag_tampering ... ok
 test inspector::rar::tests::test_escape_bsdtar_glob ... ok
@@ -278,7 +284,7 @@ test inspector::tests::test_inspect_encrypted_bay_wrong_password_returns_err ...
 test extractor::bay::tests::test_extract_bay_archive_encrypted_v3_pipelined_roundtrip_and_wrong_password ... ok
 test extractor::bay::tests::test_bay_audit_seek_table_tester_invalid_entry_type_and_oversized_toc ... ok
 
-test result: ok. 119 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.59s
+test result: ok. 122 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.01s
 
      Running unittests src\lib.rs (src-tauri\target\debug\deps\bayzip_shell-074190ddaeab439f.exe)
 

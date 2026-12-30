@@ -365,6 +365,63 @@ export function togglePathExclusion(
 }
 
 /**
+ * Returns the parent directory of a Windows or POSIX path without producing
+ * drive-relative strings like `"D:"` or empty strings.
+ */
+export function getParentDirectory(filePath: string): string {
+  const trimmed = (filePath || "").trim();
+  if (!trimmed) return ".";
+
+  // Preserve bare drive root (e.g. "D:\" or "D:") and POSIX root ("/")
+  if (/^[a-zA-Z]:[/\\]?$/.test(trimmed)) {
+    return `${trimmed.slice(0, 2)}\\`;
+  }
+  if (/^[/\\]+$/.test(trimmed)) {
+    return "/";
+  }
+
+  // Strip trailing separators before finding parent
+  const noTrail = trimmed.replace(/[/\\]+$/, "");
+  const lastSlash = Math.max(noTrail.lastIndexOf("/"), noTrail.lastIndexOf("\\"));
+  if (lastSlash === -1) {
+    return ".";
+  }
+
+  const parent = noTrail.slice(0, lastSlash);
+  if (/^[a-zA-Z]:$/.test(parent)) {
+    return `${parent}\\`;
+  }
+  if (parent === "") {
+    return "/";
+  }
+  return parent;
+}
+
+/**
+ * Joins an extraction destination directory and subfolder stem safely,
+ * preserving Windows drive roots and avoiding leading `"/stem"` on empty destinations.
+ */
+export function joinExtractSubfolder(destDir: string, stem: string): string {
+  const cleanDest = (destDir || "").trim();
+  const cleanStem = (stem || "").trim().replace(/^[/\\]+/, "");
+  if (!cleanDest) {
+    return cleanStem;
+  }
+  if (!cleanStem) {
+    return cleanDest;
+  }
+  if (/^[a-zA-Z]:[/\\]*$/.test(cleanDest)) {
+    return `${cleanDest.slice(0, 2)}\\${cleanStem}`;
+  }
+  const sep = cleanDest.includes("\\") ? "\\" : "/";
+  const noTrail = cleanDest.replace(/[/\\]+$/, "");
+  if (!noTrail) {
+    return `/${cleanStem}`;
+  }
+  return `${noTrail}${sep}${cleanStem}`;
+}
+
+/**
  * Resolves a relative staged tree entry path back to its full disk path from `selectedFiles`.
  */
 export function resolveStagedDiskPath(entryName: string, selectedFiles: string[]): string {
@@ -377,6 +434,13 @@ export function resolveStagedDiskPath(entryName: string, selectedFiles: string[]
 
   for (const stagedPath of selectedFiles) {
     const trimmed = stagedPath.replace(/[\\/]+$/, "");
+    if (!trimmed || /^[a-zA-Z]:$/.test(trimmed)) {
+      const root = trimmed ? `${trimmed}\\` : "";
+      if (root) {
+        return `${root}${cleanEntry.replace(/\//g, "\\")}`;
+      }
+      continue;
+    }
     const baseName = trimmed.split(/[/\\]/).pop() || "";
     if (!baseName) continue;
     const baseLower = baseName.toLowerCase();

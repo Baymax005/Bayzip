@@ -133,6 +133,7 @@ pub struct ExtractProgress {
     pub percent: f64,
     pub current_file: String,
     pub bytes_extracted: u64,
+    pub total_bytes: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -140,6 +141,7 @@ pub struct ExtractResponse {
     pub success: bool,
     pub output_directory: String,
     pub file_count: usize,
+    pub bytes_extracted: u64,
     pub elapsed_ms: u64,
     pub error: Option<String>,
 }

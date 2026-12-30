@@ -11,6 +11,7 @@ import {
 } from "../utils/archive";
 import { ArchiveInfo, ArchiveEntryItem, OperationProgressInfo } from "../types";
 import { FileFormatIcon, prefetchFileIcons } from "./FileFormatIcon";
+import { hasOpenModal } from "../hooks/useModalDismiss";
 
 export { normalizeArchiveEntryPath };
 
@@ -31,7 +32,7 @@ export interface ArchiveTreeInspectorProps {
   extractPassword?: string;
   isLoading?: boolean;
   onUnlockPreview?: () => void;
-  onPreviewEntry: (entryName: string) => void;
+  onPreviewEntry: (entryName: string, diskPath?: string) => void;
   excludedPaths?: Set<string>;
   onToggleExclude?: (path: string, isDir?: boolean) => void;
   onIncludeAll?: () => void;
@@ -67,6 +68,7 @@ export interface ArchiveTreeInspectorProps {
   testStatus?: "idle" | "testing" | "verified" | "error";
   testMessage?: string | null;
   streamProgress?: StreamProgressTelemetry | null;
+  disableShortcuts?: boolean;
 }
 
 export interface TreeNode {
@@ -108,10 +110,12 @@ export const ArchiveTreeInspector: React.FC<ArchiveTreeInspectorProps> = ({
   testStatus = "idle",
   testMessage,
   streamProgress = null,
+  disableShortcuts = false,
 }) => {
   const [currentFolderPath, setCurrentFolderPath] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedEntryName, setSelectedEntryName] = useState<string | null>(null);
+  const [selectedEntryDiskPath, setSelectedEntryDiskPath] = useState<string | undefined>(undefined);
   const [sortKey, setSortKey] = useState<SortKey>("name");
   const [sortOrder, setSortOrder] = useState<SortOrder>("asc");
   const containerRef = useRef<HTMLDivElement>(null);
@@ -135,6 +139,7 @@ export const ArchiveTreeInspector: React.FC<ArchiveTreeInspectorProps> = ({
     setHistoryIndex(0);
     setSearchQuery("");
     setSelectedEntryName(null);
+    setSelectedEntryDiskPath(undefined);
   }, [archiveInfo.path, selectedArchive]);
 
   // Batch prefetch icons for entries
@@ -325,7 +330,9 @@ export const ArchiveTreeInspector: React.FC<ArchiveTreeInspectorProps> = ({
   // - Enter: If selectedEntryName is a folder in currentFolderNode.subfolders, navigates into it
   // - Space: Preview selected entry
   useEffect(() => {
+    if (disableShortcuts) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (hasOpenModal()) return;
       // Ctrl+F / Cmd+F: Global shortcut to jump to search filter
       if ((e.ctrlKey || e.metaKey) && (e.key === "f" || e.key === "F")) {
         e.preventDefault();
@@ -335,7 +342,7 @@ export const ArchiveTreeInspector: React.FC<ArchiveTreeInspectorProps> = ({
       }
 
       const target = e.target as HTMLElement | null;
-      if (target?.tagName === "INPUT" || target?.tagName === "TEXTAREA") return;
+      if (target?.tagName === "INPUT" || target?.tagName === "TEXTAREA" || target?.tagName === "SELECT") return;
 
       // Backspace or Alt+ArrowUp: navigate to parent directory if not root
       if (e.key === "Backspace" || (e.altKey && e.key === "ArrowUp")) {
@@ -354,6 +361,7 @@ export const ArchiveTreeInspector: React.FC<ArchiveTreeInspectorProps> = ({
         if (targetFolder) {
           e.preventDefault();
           setSelectedEntryName(null);
+          setSelectedEntryDiskPath(undefined);
           navigateToFolder(targetFolder.path);
           return;
         }
@@ -362,12 +370,12 @@ export const ArchiveTreeInspector: React.FC<ArchiveTreeInspectorProps> = ({
       // Space: preview selected entry
       if (e.key === " " && selectedEntryName) {
         e.preventDefault();
-        onPreviewEntry(selectedEntryName);
+        onPreviewEntry(selectedEntryName, selectedEntryDiskPath);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedEntryName, onPreviewEntry, currentFolderPath, currentFolderNode, historyIndex]);
+  }, [disableShortcuts, selectedEntryName, selectedEntryDiskPath, onPreviewEntry, currentFolderPath, currentFolderNode, historyIndex]);
 
   // Breadcrumbs representation
   const breadcrumbSegments = useMemo(() => {
@@ -673,16 +681,19 @@ export const ArchiveTreeInspector: React.FC<ArchiveTreeInspectorProps> = ({
                   rowHeight={34}
                   resetScrollTrigger={searchQuery}
                   className="flex-1 h-full custom-scrollbar"
-                  renderRow={(item) => {
+                  renderRow={(item, rowIndex) => {
                     if (item.kind === "folder") {
                       const folder = item.data;
                       const isFolderSkipped = isDirExcluded(folder.path);
 
                       return (
                         <div
-                          key={`folder-${folder.path}`}
+                          key={`folder-${folder.path}-${rowIndex}`}
                           onDoubleClick={() => navigateToFolder(folder.path)}
-                          onClick={() => setSelectedEntryName(folder.path)}
+                          onClick={() => {
+                            setSelectedEntryName(folder.path);
+                            setSelectedEntryDiskPath(undefined);
+                          }}
                           style={{ height: "34px" }}
                           className={`flex items-center justify-between px-3 text-xs transition-colors cursor-pointer group box-border select-none border-b border-[#232327] ${
                             selectedEntryName === folder.path
@@ -731,18 +742,24 @@ export const ArchiveTreeInspector: React.FC<ArchiveTreeInspectorProps> = ({
 
                     const file = item.data;
                     const isSkipped = isFileExcluded(file.name);
+                    const isRowSelected =
+                      selectedEntryName === file.name &&
+                      (file.diskPath ? selectedEntryDiskPath === file.diskPath : true);
                     const leafName = file.name.includes("/")
                       ? file.name.slice(file.name.lastIndexOf("/") + 1)
                       : file.name;
 
                     return (
                       <div
-                        key={`file-${file.name}`}
-                        onClick={() => setSelectedEntryName(file.name)}
-                        onDoubleClick={() => onPreviewEntry(file.name)}
+                        key={`file-${file.diskPath || file.name}-${rowIndex}`}
+                        onClick={() => {
+                          setSelectedEntryName(file.name);
+                          setSelectedEntryDiskPath(file.diskPath);
+                        }}
+                        onDoubleClick={() => onPreviewEntry(file.name, file.diskPath)}
                         style={{ height: "34px" }}
                         className={`flex items-center justify-between px-3 text-xs transition-colors cursor-pointer group box-border select-none border-b border-[#232327] ${
-                          selectedEntryName === file.name
+                          isRowSelected
                             ? "bg-[#1B2836] border-l-2 border-[#38BDF8]"
                             : isSkipped
                               ? "opacity-50 hover:opacity-85 bg-rose-950/15 border-l-2 border-rose-500/80"
@@ -772,7 +789,7 @@ export const ArchiveTreeInspector: React.FC<ArchiveTreeInspectorProps> = ({
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              onPreviewEntry(file.name);
+                              onPreviewEntry(file.name, file.diskPath);
                             }}
                             className="p-1 rounded text-[#9CA3AF] hover:text-[#38BDF8] hover:bg-[#252529] transition-colors cursor-pointer"
                             title="Preview file contents (Space)"

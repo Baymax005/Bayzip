@@ -1,5 +1,13 @@
 import { formatBytes } from "./utils/format";
-import { computeExcludedBytes, getArchiveStemName, isArchiveFile, resolveStagedDiskPath, togglePathExclusion } from "./utils/archive";
+import {
+  computeExcludedBytes,
+  getArchiveStemName,
+  getParentDirectory,
+  isArchiveFile,
+  joinExtractSubfolder,
+  resolveStagedDiskPath,
+  togglePathExclusion,
+} from "./utils/archive";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -67,6 +75,19 @@ export default function App() {
   const [isInspectingStaged, setIsInspectingStaged] = useState<boolean>(false);
   const [excludedCompressPaths, setExcludedCompressPaths] = useState<Set<string>>(new Set());
   const stagedCacheRef = useRef<Map<string, { info: SelectedItemInfo; entries: ArchiveEntryItem[] }>>(new Map());
+  const archiveReqIdRef = useRef(0);
+  const previewReqIdRef = useRef(0);
+  const testResetTimerRef = useRef<number | null>(null);
+  const activeOperationPromiseRef = useRef<Promise<unknown> | null>(null);
+  const compressCancelledRef = useRef(false);
+  const lastAutoFilledFirstRef = useRef<string | null>(null);
+
+  const clearTestResetTimer = () => {
+    if (testResetTimerRef.current !== null) {
+      window.clearTimeout(testResetTimerRef.current);
+      testResetTimerRef.current = null;
+    }
+  };
 
   // Dialog & Modal Visibilities
   const [isCompressModalOpen, setIsCompressModalOpen] = useState(false);
@@ -152,6 +173,8 @@ export default function App() {
     isCompressing ||
     isExtracting ||
     testStatus === "testing";
+  const isAnyModalOpenRef = useRef(isAnyModalOpen);
+  isAnyModalOpenRef.current = isAnyModalOpen;
 
   // Registry Sync State
   const [isSyncingRegistry, setIsSyncingRegistry] = useState(false);
@@ -221,6 +244,7 @@ export default function App() {
   // Cancellation Handlers
   const handleCancelCompress = async () => {
     try {
+      compressCancelledRef.current = true;
       setIsCancellingCompress(true);
       await invoke("cancel_compression");
     } catch (e) {
@@ -239,13 +263,21 @@ export default function App() {
 
   const handleCancelTest = async () => {
     try {
+      clearTestResetTimer();
       await invoke("cancel_test_archive");
       setTestStatus("idle");
       setTestMessage(null);
       setTestProgress(null);
+      setIsHudDetached(false);
+      invoke("close_progress_window").catch(() => {});
     } catch (e) {
       console.error("Failed to cancel archive test:", e);
     }
+  };
+
+  const handleSmartMediaBypassChange = (enabled: boolean) => {
+    setSmartMediaBypass(enabled);
+    invoke("set_smart_media_bypass", { enabled }).catch(() => {});
   };
 
   const handleDetachProgress = async () => {
@@ -260,6 +292,7 @@ export default function App() {
 
   // Close Guard: intercept window close when an operation is actively running
   useEffect(() => {
+    let isMounted = true;
     let unlisten: (() => void) | undefined;
     getCurrentWindow()
       .onCloseRequested(async (event) => {
@@ -269,12 +302,24 @@ export default function App() {
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (isMounted) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
       })
       .catch((err) => console.error("Error setting onCloseRequested listener:", err));
 
     return () => {
+      isMounted = false;
       if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Clear pending test status reset timer on unmount
+  useEffect(() => {
+    return () => {
+      clearTestResetTimer();
     };
   }, []);
 
@@ -290,18 +335,27 @@ export default function App() {
 
   const handleConfirmAbortAndExit = async () => {
     try {
-      if (isCompressing) {
+      if (isCompressingRef.current) {
+        compressCancelledRef.current = true;
         await invoke("cancel_compression").catch(() => {});
       }
-      if (isExtracting) {
+      if (isExtractingRef.current) {
         await invoke("cancel_extraction").catch(() => {});
       }
-      if (testStatus === "testing") {
+      if (testStatusRef.current === "testing") {
         await invoke("cancel_test_archive").catch(() => {});
       }
+      // Wait for active Rust operation cleanup (partial file unlink / unlock) before terminating
+      const pending = activeOperationPromiseRef.current;
+      if (pending) {
+        await Promise.race([
+          pending.catch(() => {}),
+          new Promise((r) => setTimeout(r, 1500)),
+        ]);
+      } else {
+        await new Promise((r) => setTimeout(r, 350));
+      }
       await invoke("close_progress_window").catch(() => {});
-      // Short delay ensuring OS unlinks partial files before termination
-      await new Promise((r) => setTimeout(r, 200));
       await invoke("exit_app").catch(() => {
         getCurrentWindow().destroy().catch(() => {});
       });
@@ -323,7 +377,9 @@ export default function App() {
     if (!isCompressing && !isExtracting) return;
     const handleVisibilityChange = () => {
       if (document.hidden && (isCompressing || isExtracting)) {
-        invoke("open_progress_window").catch(() => {});
+        invoke("open_progress_window")
+          .then(() => setIsHudDetached(true))
+          .catch(() => {});
       }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -413,7 +469,11 @@ export default function App() {
   };
 
   // Preview Entry
-  const handlePreviewEntry = async (entryName: string, overridePassword?: string) => {
+  const handlePreviewEntry = async (
+    entryName: string,
+    explicitDiskPath?: string,
+    overridePassword?: string
+  ) => {
     const isDiskFile = !selectedArchive;
     if (!isDiskFile) {
       const effectivePwd = overridePassword !== undefined ? overridePassword : extractPassword;
@@ -426,21 +486,26 @@ export default function App() {
       }
     }
 
+    const reqId = ++previewReqIdRef.current;
     setIsPreviewOpen(true);
     setIsPreviewLoading(true);
     setPreviewError(null);
     setPreviewData(null);
 
     if (isDiskFile) {
-      const diskPath = resolveStagedDiskPath(entryName, selectedFiles);
+      const diskPath = explicitDiskPath || resolveStagedDiskPath(entryName, selectedFiles);
       setPreviewTargetDisplayPath(diskPath);
       try {
         const res = await invoke<ArchiveEntryPreview>("preview_staged_file", { path: diskPath });
+        if (reqId !== previewReqIdRef.current) return;
         setPreviewData(res);
       } catch (err: unknown) {
+        if (reqId !== previewReqIdRef.current) return;
         setPreviewError(typeof err === "string" ? err : String(err));
       } finally {
-        setIsPreviewLoading(false);
+        if (reqId === previewReqIdRef.current) {
+          setIsPreviewLoading(false);
+        }
       }
       return;
     }
@@ -455,21 +520,27 @@ export default function App() {
         entryName,
         password: pwdToUse.trim() ? pwdToUse.trim() : null,
       });
+      if (reqId !== previewReqIdRef.current) return;
       setPreviewData(res);
     } catch (err: unknown) {
+      if (reqId !== previewReqIdRef.current) return;
       const errStr = typeof err === "string" ? err : String(err);
       const lower = errStr.toLowerCase();
       if (lower.includes("password") || lower.includes("decrypt")) {
         setIsPreviewOpen(false);
         setPendingPreviewEntry(entryName);
         setPasswordPromptIntent("preview");
+        setExtractPassword("");
+        setShowExtractPassword(false);
         setExtractError(errStr);
         setIsPasswordPromptOpen(true);
       } else {
         setPreviewError(errStr);
       }
     } finally {
-      setIsPreviewLoading(false);
+      if (reqId === previewReqIdRef.current) {
+        setIsPreviewLoading(false);
+      }
     }
   };
 
@@ -513,19 +584,50 @@ export default function App() {
     setIsInspectingStaged(true);
     Promise.all([
       invoke<SelectedItemInfo[]>("get_selected_items_info", { paths: pathsToAdd }),
-      invoke<ArchiveEntryItem[]>("inspect_staged_items", { paths: pathsToAdd }),
+      Promise.all(
+        pathsToAdd.map((p) =>
+          invoke<ArchiveEntryItem[]>("inspect_staged_items", { paths: [p] }).catch(() => [] as ArchiveEntryItem[])
+        )
+      ),
     ])
-      .then(([infos, newEntries]) => {
+      .then(([infos, perPathEntries]) => {
         if (!isCurrent) return;
-        infos.forEach((info) => {
-          const baseName = info.name;
-          const matchingEntries = newEntries.filter((e) => {
-            const clean = e.name.replace(/\\/g, "/").replace(/^\/+/, "");
-            return clean === baseName || clean === `${baseName}/` || clean.startsWith(`${baseName}/`);
-          });
+        const infoByPath = new Map<string, SelectedItemInfo>();
+        infos.forEach((info) => infoByPath.set(info.path, info));
+
+        pathsToAdd.forEach((stagedPath, idx) => {
+          const info = infoByPath.get(stagedPath);
+          if (!info) return;
+          const rawEntries = perPathEntries[idx] || [];
+          const trimmedRoot = info.path.replace(/[\\/]+$/, "");
+          const isDriveRoot = /^[a-zA-Z]:$/.test(trimmedRoot);
+          const rootBase = isDriveRoot ? "" : (trimmedRoot.split(/[/\\]/).pop() || info.name);
+          const rootBaseLower = rootBase.toLowerCase();
+
+          const mappedEntries: ArchiveEntryItem[] =
+            rawEntries.length > 0
+              ? rawEntries.map((e) => {
+                  const clean = e.name.replace(/\\/g, "/").replace(/^\.?\/+/, "").replace(/\/+$/, "");
+                  let diskPath = trimmedRoot;
+                  if (isDriveRoot) {
+                    diskPath = `${trimmedRoot}\\${clean.replace(/\//g, "\\")}`;
+                  } else if (info.is_dir) {
+                    if (clean.toLowerCase() === rootBaseLower) {
+                      diskPath = trimmedRoot;
+                    } else if (clean.toLowerCase().startsWith(`${rootBaseLower}/`)) {
+                      const rel = clean.slice(rootBase.length + 1).replace(/\//g, "\\");
+                      diskPath = `${trimmedRoot}\\${rel}`;
+                    } else if (clean) {
+                      diskPath = `${trimmedRoot}\\${clean.replace(/\//g, "\\")}`;
+                    }
+                  }
+                  return { ...e, diskPath };
+                })
+              : [{ name: info.name, size: info.size, is_dir: info.is_dir, diskPath: info.path }];
+
           stagedCacheRef.current.set(info.path, {
             info,
-            entries: matchingEntries.length > 0 ? matchingEntries : [{ name: info.name, size: info.size, is_dir: info.is_dir }],
+            entries: mappedEntries,
           });
         });
 
@@ -550,32 +652,42 @@ export default function App() {
     };
   }, [selectedFiles, isCompressing]);
 
-  // Auto-fill archive name & default output destination from first staged item
+  // Auto-fill archive name & default output destination only when the first staged item changes
   useEffect(() => {
-    if (selectedFiles.length > 0) {
-      const first = selectedFiles[0];
-      if (!customArchiveName) {
-        const filename = first.split(/[/\\]/).pop() || "bayzip_archive";
-        const stem = getArchiveStemName(filename);
-        setCustomArchiveName(stem);
-      }
-      if (!compressDestDir) {
-        const firstParent = first.replace(/[/\\][^/\\]+$/, "");
-        if (firstParent && firstParent !== first) {
-          setCompressDestDir(firstParent);
-        }
-      }
+    if (selectedFiles.length === 0) {
+      lastAutoFilledFirstRef.current = null;
+      return;
     }
-  }, [selectedFiles, customArchiveName, compressDestDir]);
+    const first = selectedFiles[0];
+    if (lastAutoFilledFirstRef.current === first) {
+      return;
+    }
+    lastAutoFilledFirstRef.current = first;
+
+    const filename = first.split(/[/\\]/).pop() || "bayzip_archive";
+    const stem = getArchiveStemName(filename);
+    setCustomArchiveName((prev) => (prev ? prev : stem));
+
+    const firstParent = getParentDirectory(first);
+    if (firstParent) {
+      setCompressDestDir((prev) => (prev ? prev : firstParent));
+    }
+  }, [selectedFiles]);
 
   // Select Archive Handler
   const selectArchive = async (filePath: string, pwd?: string) => {
     if (!isArchiveFile(filePath)) {
+      archiveReqIdRef.current += 1;
+      previewReqIdRef.current += 1;
       setSelectedArchive(null);
       setArchiveInfo(null);
       setSelectedFiles((prev) => [...new Set([...prev, filePath])]);
       return;
     }
+
+    const reqId = ++archiveReqIdRef.current;
+    previewReqIdRef.current += 1;
+    clearTestResetTimer();
 
     // Switch to Archive View
     setSelectedFiles([]);
@@ -587,12 +699,12 @@ export default function App() {
 
     if (pwd === undefined) {
       setExtractPassword("");
+      setShowExtractPassword(false);
       setExtractError(null);
       setPendingPreviewEntry(null);
     }
 
-    const parentDir = filePath.replace(/[/\\][^/\\]+$/, "");
-    setExtractDest(parentDir || ".");
+    setExtractDest(getParentDirectory(filePath));
 
     const filename = filePath.split(/[/\\]/).pop() || "archive";
     const lower = filename.toLowerCase();
@@ -610,6 +722,7 @@ export default function App() {
     } catch {
       initialSize = 0;
     }
+    if (reqId !== archiveReqIdRef.current) return;
 
     const fallbackInfo: ArchiveInfo = {
       path: filePath,
@@ -632,6 +745,7 @@ export default function App() {
         path: filePath,
         password: suppliedPwd,
       });
+      if (reqId !== archiveReqIdRef.current) return;
       if (info.size === 0 && initialSize > 0) {
         info.size = initialSize;
       }
@@ -645,12 +759,15 @@ export default function App() {
         setIsPasswordPromptOpen(true);
       }
     } catch (err) {
+      if (reqId !== archiveReqIdRef.current) return;
       console.error("Failed to inspect archive info:", err);
       const errStr = String(err);
       const errLower = errStr.toLowerCase();
       const isEnc = errLower.includes("password") || errLower.includes("encrypt") || errLower.includes("decrypt");
       if (suppliedPwd) {
         setArchiveInfo({ ...fallbackInfo, is_encrypted: true });
+        setExtractPassword("");
+        setShowExtractPassword(false);
         setExtractError(errStr);
         setIsPasswordPromptOpen(true);
       } else {
@@ -662,7 +779,9 @@ export default function App() {
         }
       }
     } finally {
-      setIsInspectingArchive(false);
+      if (reqId === archiveReqIdRef.current) {
+        setIsInspectingArchive(false);
+      }
     }
   };
 
@@ -673,12 +792,21 @@ export default function App() {
     let unlistenCompress: (() => void) | undefined;
     let unlistenExtract: (() => void) | undefined;
     let unlistenTest: (() => void) | undefined;
+    let unlistenBypass: (() => void) | undefined;
+    let unlistenCancelled: (() => void) | undefined;
+    let unlistenHudClosed: (() => void) | undefined;
 
     invoke<SystemSpecs>("get_system_specs")
       .then((res) => {
         if (isMounted) setSpecs(res);
       })
       .catch((err) => console.error("Specs query error:", err));
+
+    invoke<boolean>("get_smart_media_bypass")
+      .then((val) => {
+        if (isMounted) setSmartMediaBypass(val);
+      })
+      .catch(() => {});
 
     invoke<StartupCommand>("get_cli_args")
       .then((cmd) => {
@@ -710,6 +838,10 @@ export default function App() {
 
     getCurrentWebview()
       .onDragDropEvent((event) => {
+        if (isAnyModalOpenRef.current) {
+          setIsDraggingOver(false);
+          return;
+        }
         if (event.payload.type === "over" || event.payload.type === "enter") {
           setIsDraggingOver(true);
         } else if (event.payload.type === "leave") {
@@ -762,12 +894,48 @@ export default function App() {
       })
       .catch(() => {});
 
+    listen<boolean>("smart_media_bypass_changed", (event) => {
+      if (isMounted) setSmartMediaBypass(event.payload);
+    })
+      .then((fn) => {
+        if (isMounted) unlistenBypass = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    listen<string>("operation_cancelled", (event) => {
+      if (!isMounted) return;
+      if (event.payload === "compress") {
+        compressCancelledRef.current = true;
+        setIsCancellingCompress(true);
+      } else if (event.payload === "extract") {
+        setIsCancellingExtract(true);
+      }
+    })
+      .then((fn) => {
+        if (isMounted) unlistenCancelled = fn;
+        else fn();
+      })
+      .catch(() => {});
+
+    listen("progress_window_closed", () => {
+      if (isMounted) setIsHudDetached(false);
+    })
+      .then((fn) => {
+        if (isMounted) unlistenHudClosed = fn;
+        else fn();
+      })
+      .catch(() => {});
+
     return () => {
       isMounted = false;
       if (unlistenDrop) unlistenDrop();
       if (unlistenCompress) unlistenCompress();
       if (unlistenExtract) unlistenExtract();
       if (unlistenTest) unlistenTest();
+      if (unlistenBypass) unlistenBypass();
+      if (unlistenCancelled) unlistenCancelled();
+      if (unlistenHudClosed) unlistenHudClosed();
     };
   }, []);
 
@@ -838,15 +1006,22 @@ export default function App() {
 
   const handleClearSelection = () => {
     if (isCompressingRef.current || isExtractingRef.current || isTestingRef.current) return;
+    archiveReqIdRef.current += 1;
+    previewReqIdRef.current += 1;
+    clearTestResetTimer();
+    lastAutoFilledFirstRef.current = null;
     setSelectedFiles([]);
     setSelectedArchive(null);
     setArchiveInfo(null);
     setCustomArchiveName("");
     setCompressDestDir("");
+    setCompressPassword("");
+    setShowCompressPassword(false);
     setStagedEntries([]);
     setExcludedPaths(new Set());
     setExcludedCompressPaths(new Set());
     setExtractPassword("");
+    setShowExtractPassword(false);
     setExtractError(null);
     setIsPasswordPromptOpen(false);
     setPendingPreviewEntry(null);
@@ -855,6 +1030,7 @@ export default function App() {
     setIsProgressMinimized(false);
     setIsCompressModalOpen(false);
     setIsExtractModalOpen(false);
+    setIsInspectingArchive(false);
   };
 
   // In-Place Test Action
@@ -888,6 +1064,7 @@ export default function App() {
       }
     }
 
+    clearTestResetTimer();
     isTestingRef.current = true;
     setTestStatus("testing");
     setTestMessage("Verifying container integrity & stream checksums...");
@@ -899,10 +1076,12 @@ export default function App() {
     });
 
     try {
-      const res = await invoke<TestArchiveResponse>("test_archive", {
+      const testPromise = invoke<TestArchiveResponse>("test_archive", {
         archivePath: targetArchive,
         password: extractPassword.trim() ? extractPassword.trim() : undefined,
       });
+      activeOperationPromiseRef.current = testPromise;
+      const res = await testPromise;
 
       if (!res.success && isCancelledError(res.error)) {
         setTestStatus("idle");
@@ -911,6 +1090,8 @@ export default function App() {
         setTestStatus("error");
         setTestMessage("Password required for encrypted archive");
         setPasswordPromptIntent("unlock");
+        setExtractPassword("");
+        setShowExtractPassword(false);
         setExtractError(res.error);
         setIsPasswordPromptOpen(true);
       } else if (res.is_ok) {
@@ -934,6 +1115,8 @@ export default function App() {
         setTestStatus("error");
         setTestMessage("Password required for encrypted archive");
         setPasswordPromptIntent("unlock");
+        setExtractPassword("");
+        setShowExtractPassword(false);
         setExtractError(errStr);
         setIsPasswordPromptOpen(true);
       } else {
@@ -941,9 +1124,14 @@ export default function App() {
         setTestMessage(`Verification failed: ${errStr}`);
       }
     } finally {
+      activeOperationPromiseRef.current = null;
       isTestingRef.current = false;
       setTestProgress(null);
-      setTimeout(() => {
+      setIsHudDetached(false);
+      invoke("close_progress_window").catch(() => {});
+      clearTestResetTimer();
+      testResetTimerRef.current = window.setTimeout(() => {
+        testResetTimerRef.current = null;
         setTestStatus("idle");
         setTestMessage(null);
       }, 5000);
@@ -973,6 +1161,8 @@ export default function App() {
     }
 
     isCompressingRef.current = true;
+    compressCancelledRef.current = false;
+    const passwordSnapshot = effectiveEncryption !== "none" && compressPassword.trim() ? compressPassword.trim() : undefined;
     const targetArchiveName =
       customArchiveName.trim() ||
       (selectedFiles.length === 1 ? selectedFiles[0].split(/[/\\]/).pop() || "archive" : "archive");
@@ -1002,8 +1192,11 @@ export default function App() {
         let totalElapsed = 0;
 
         for (let i = 0; i < selectedFiles.length; i++) {
+          if (compressCancelledRef.current) {
+            break;
+          }
           const file = selectedFiles[i];
-          const res = await invoke<CompressResult>("compress_files", {
+          const compressPromise = invoke<CompressResult>("compress_files", {
             payload: {
               files: [file],
               format: selectedFormat,
@@ -1011,14 +1204,16 @@ export default function App() {
               slider_value: sliderValue,
               custom_name: undefined,
               encryption: effectiveEncryption,
-              password: effectiveEncryption !== "none" && compressPassword.trim() ? compressPassword.trim() : undefined,
+              password: passwordSnapshot,
               output_dir: !archiveToOriginalPath && compressDestDir.trim() ? compressDestDir.trim() : undefined,
               smart_bypass: smartMediaBypass,
               excluded_paths: excludedCompressPaths.size > 0 ? Array.from(excludedCompressPaths) : undefined,
             },
           });
-          if (!res.success) {
-            if (!isCancelledError(res.error)) {
+          activeOperationPromiseRef.current = compressPromise;
+          const res = await compressPromise;
+          if (!res.success || compressCancelledRef.current) {
+            if (!res.success && !isCancelledError(res.error)) {
               setGlobalError({
                 title: "Compression Failed",
                 message: res.error || `Failed to compress ${file}`,
@@ -1032,7 +1227,7 @@ export default function App() {
           lastRes = res;
         }
 
-        if (lastRes && lastRes.success) {
+        if (lastRes && lastRes.success && !compressCancelledRef.current) {
           setCompressResult({
             ...lastRes,
             original_size: totalOrig,
@@ -1041,7 +1236,7 @@ export default function App() {
           });
         }
       } else {
-        const res = await invoke<CompressResult>("compress_files", {
+        const compressPromise = invoke<CompressResult>("compress_files", {
           payload: {
             files: selectedFiles,
             format: selectedFormat,
@@ -1049,15 +1244,17 @@ export default function App() {
             slider_value: sliderValue,
             custom_name: customArchiveName.trim() || undefined,
             encryption: effectiveEncryption,
-            password: effectiveEncryption !== "none" && compressPassword.trim() ? compressPassword.trim() : undefined,
+            password: passwordSnapshot,
             output_dir: !archiveToOriginalPath && compressDestDir.trim() ? compressDestDir.trim() : undefined,
             smart_bypass: smartMediaBypass,
             excluded_paths: excludedCompressPaths.size > 0 ? Array.from(excludedCompressPaths) : undefined,
           },
         });
-        if (res.success) {
+        activeOperationPromiseRef.current = compressPromise;
+        const res = await compressPromise;
+        if (res.success && !compressCancelledRef.current) {
           setCompressResult(res);
-        } else if (!isCancelledError(res.error)) {
+        } else if (!res.success && !isCancelledError(res.error)) {
           setGlobalError({
             title: "Compression Failed",
             message: res.error || "An unexpected error occurred during compression.",
@@ -1067,7 +1264,7 @@ export default function App() {
     } catch (err) {
       console.error("Compression execution error:", err);
       const errStr = String(err);
-      if (!isCancelledError(errStr)) {
+      if (!isCancelledError(errStr) && !compressCancelledRef.current) {
         setGlobalError({
           title: "Compression Failed",
           message: "Failed to create archive.",
@@ -1075,6 +1272,8 @@ export default function App() {
         });
       }
     } finally {
+      activeOperationPromiseRef.current = null;
+      compressCancelledRef.current = false;
       isCompressingRef.current = false;
       setIsCompressing(false);
       setIsCompressModalOpen(false);
@@ -1082,6 +1281,9 @@ export default function App() {
       setActiveCompressConfig(null);
       setCompressProgress(null);
       setIsProgressMinimized(false);
+      setIsHudDetached(false);
+      setCompressPassword("");
+      setShowCompressPassword(false);
       invoke("close_progress_window").catch(() => {});
     }
   };
@@ -1125,18 +1327,22 @@ export default function App() {
       if (effectiveSubfolder) {
         const fallbackName = selectedArchive ? selectedArchive.split(/[/\\]/).pop() || "archive" : "archive";
         const stem = getArchiveStemName(archiveInfo?.filename || fallbackName);
-        const cleanDest = effectiveDest.replace(/[/\\]+$/, "");
-        finalDest = `${cleanDest}/${stem}`;
+        finalDest = joinExtractSubfolder(effectiveDest, stem);
       }
 
-      const res = await invoke<ExtractResult>("extract_archive", {
+      const rawTotal = archiveInfo?.total_uncompressed_size || archiveInfo?.size || 0;
+      const effectiveExpected = Math.max(0, rawTotal - computeExcludedBytes(excludedPaths, archiveInfo?.entries));
+
+      const extractPromise = invoke<ExtractResult>("extract_archive", {
         archivePath: selectedArchive,
         destination: finalDest,
         password: effectivePassword.trim() ? effectivePassword.trim() : undefined,
-        expectedSize: archiveInfo?.total_uncompressed_size || archiveInfo?.size || undefined,
+        expectedSize: effectiveExpected > 0 ? effectiveExpected : undefined,
         extractToSubfolder: effectiveSubfolder,
         excludedPaths: excludedPaths.size > 0 ? Array.from(excludedPaths) : undefined,
       });
+      activeOperationPromiseRef.current = extractPromise;
+      const res = await extractPromise;
 
       if (!res.success) {
         if (isCancelledError(res.error)) {
@@ -1145,6 +1351,8 @@ export default function App() {
           res.error &&
           (res.error.toLowerCase().includes("password") || res.error.toLowerCase().includes("decrypt"))
         ) {
+          setExtractPassword("");
+          setShowExtractPassword(false);
           setPasswordPromptIntent("extract");
           setExtractError(res.error);
           setIsPasswordPromptOpen(true);
@@ -1167,6 +1375,8 @@ export default function App() {
       if (isCancelledError(errStr)) {
         // User cancelled intentionally; suppress error modal
       } else if (errStr.toLowerCase().includes("password") || errStr.toLowerCase().includes("decrypt")) {
+        setExtractPassword("");
+        setShowExtractPassword(false);
         setExtractError(errStr);
         setPasswordPromptIntent("extract");
         setIsPasswordPromptOpen(true);
@@ -1179,12 +1389,14 @@ export default function App() {
         });
       }
     } finally {
+      activeOperationPromiseRef.current = null;
       isExtractingRef.current = false;
       setIsExtracting(false);
       setIsExtractModalOpen(false);
       setIsCancellingExtract(false);
       setExtractProgress(null);
       setIsProgressMinimized(false);
+      setIsHudDetached(false);
       invoke("close_progress_window").catch(() => {});
     }
   };
@@ -1197,25 +1409,35 @@ export default function App() {
       return;
     }
 
+    const reqId = ++archiveReqIdRef.current;
     const pwd = extractPassword.trim();
+    const targetArchive = selectedArchive;
+    const intent = passwordPromptIntent;
+    const previewTarget = pendingPreviewEntry;
+
     setIsInspectingArchive(true);
     setExtractError(null);
     try {
       const info = await invoke<ArchiveInfo>("get_archive_info", {
-        path: selectedArchive,
+        path: targetArchive,
         password: pwd,
       });
+      if (reqId !== archiveReqIdRef.current) return;
       setArchiveInfo(info);
       setIsPasswordPromptOpen(false);
-      if (passwordPromptIntent === "preview" && pendingPreviewEntry) {
-        const target = pendingPreviewEntry;
+      if (intent === "preview" && previewTarget) {
         setPendingPreviewEntry(null);
-        await handlePreviewEntry(target, pwd);
+        await handlePreviewEntry(previewTarget, undefined, pwd);
       }
     } catch (err) {
+      if (reqId !== archiveReqIdRef.current) return;
+      setExtractPassword("");
+      setShowExtractPassword(false);
       setExtractError(String(err));
     } finally {
-      setIsInspectingArchive(false);
+      if (reqId === archiveReqIdRef.current) {
+        setIsInspectingArchive(false);
+      }
     }
   };
 
@@ -1270,6 +1492,50 @@ export default function App() {
       setIsSyncingRegistry(false);
     }
   };
+
+  // Wire advertised global toolbar shortcuts (Ctrl+O, Ctrl+N, Ctrl+T)
+  const shortcutHandlersRef = useRef({
+    openArchive: handleSelectArchive,
+    addFiles: handleSelectFiles,
+    testArchive: handleInPlaceTest,
+    canTest: Boolean(selectedArchive && archiveInfo),
+  });
+  shortcutHandlersRef.current = {
+    openArchive: handleSelectArchive,
+    addFiles: handleSelectFiles,
+    testArchive: handleInPlaceTest,
+    canTest: Boolean(selectedArchive && archiveInfo),
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isAnyModalOpenRef.current) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.tagName === "INPUT" ||
+        target?.tagName === "TEXTAREA" ||
+        target?.tagName === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+
+      const key = e.key.toLowerCase();
+      if (key === "o") {
+        e.preventDefault();
+        shortcutHandlersRef.current.openArchive();
+      } else if (key === "n") {
+        e.preventDefault();
+        shortcutHandlersRef.current.addFiles();
+      } else if (key === "t" && shortcutHandlersRef.current.canTest) {
+        e.preventDefault();
+        shortcutHandlersRef.current.testArchive();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   // Determine active document name for Titlebar
   const activeDocumentName = selectedArchive
@@ -1454,6 +1720,7 @@ export default function App() {
           testStatus={testStatus}
           testMessage={testMessage}
           streamProgress={activeStreamTelemetry}
+          disableShortcuts={isAnyModalOpen}
           emptyState={
             <UnifiedDropHub
               onSelectArchive={handleSelectArchive}
@@ -1468,6 +1735,10 @@ export default function App() {
         <CompressModal
           isOpen={isCompressing ? !isProgressMinimized : isCompressModalOpen}
           onClose={() => {
+            if (!isCompressing) {
+              setCompressPassword("");
+              setShowCompressPassword(false);
+            }
             setIsCompressModalOpen(false);
             setIsProgressMinimized(false);
           }}
@@ -1491,7 +1762,7 @@ export default function App() {
           separateArchives={separateArchives}
           setSeparateArchives={setSeparateArchives}
           smartMediaBypass={smartMediaBypass}
-          setSmartMediaBypass={setSmartMediaBypass}
+          setSmartMediaBypass={handleSmartMediaBypassChange}
           sliderValue={sliderValue}
           setSliderValue={setSliderValue}
           specs={specs}
@@ -1524,7 +1795,11 @@ export default function App() {
           isCancelling={isCancellingExtract}
           archiveName={archiveInfo?.filename || (selectedArchive ? selectedArchive.split(/[/\\]/).pop() : undefined)}
           extractProgress={extractProgress}
-          totalUncompressedSize={archiveInfo?.total_uncompressed_size || archiveInfo?.size || 0}
+          totalUncompressedSize={Math.max(
+            0,
+            (archiveInfo?.total_uncompressed_size || archiveInfo?.size || 0) -
+              computeExcludedBytes(excludedPaths, archiveInfo?.entries)
+          )}
           onCancelExtract={handleCancelExtract}
           onMinimizeToFooter={() => setIsProgressMinimized(true)}
           onDetachToDesktop={handleDetachProgress}
@@ -1536,6 +1811,11 @@ export default function App() {
           onClose={() => {
             setIsPasswordPromptOpen(false);
             setPendingPreviewEntry(null);
+            setExtractError(null);
+            if (!archiveInfo?.entries || archiveInfo.entries.length === 0) {
+              setExtractPassword("");
+              setShowExtractPassword(false);
+            }
           }}
           password={extractPassword}
           setPassword={setExtractPassword}
@@ -1585,7 +1865,9 @@ export default function App() {
       <FilePreviewModal
         isOpen={isPreviewOpen}
         onClose={() => {
+          previewReqIdRef.current += 1;
           setIsPreviewOpen(false);
+          setIsPreviewLoading(false);
           setPreviewData(null);
           setPreviewError(null);
           setPreviewTargetDisplayPath("");

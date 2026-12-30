@@ -1,7 +1,12 @@
 import { formatBytes } from "../utils/format";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { ArchiveEntryPreview } from "../types";
 import { FileFormatIcon, getFileCategory } from "./FileFormatIcon";
+import { useModalDismiss } from "../hooks/useModalDismiss";
+
+function getLeafName(pathStr: string): string {
+  return pathStr.split(/[/\\]/).pop() || pathStr;
+}
 
 interface FilePreviewModalProps {
   isOpen: boolean;
@@ -24,6 +29,26 @@ export function FilePreviewModal({
 }: FilePreviewModalProps) {
   const [copied, setCopied] = useState(false);
   const [wrapText, setWrapText] = useState(true);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const { handleBackdropClick } = useModalDismiss({ isOpen, onClose });
+
+  // Clean up copied feedback timer on close/unmount
+  useEffect(() => {
+    if (!isOpen) {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+      setCopied(false);
+    }
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, [isOpen]);
 
   // Split and cap lines to prevent DOM lockup on large files (>3,000 lines)
   const { renderedLines, totalLineCount, isCapped } = useMemo(() => {
@@ -46,39 +71,38 @@ export function FilePreviewModal({
     };
   }, [preview?.content, preview?.preview_type]);
 
-  // Close on Escape key
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, onClose]);
-
   if (!isOpen) return null;
+
+  const canShowTextControls = Boolean(preview?.content && preview.preview_type !== "image");
 
   const handleCopy = () => {
     if (preview?.content && preview.preview_type !== "image") {
-      navigator.clipboard.writeText(preview.content);
+      navigator.clipboard.writeText(preview.content).catch(() => {});
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopied(false);
+      }, 2000);
     }
   };
 
   const getFileExtension = (name: string): string => {
-    const parts = name.split(".");
+    const leaf = getLeafName(name);
+    const parts = leaf.split(".");
     return parts.length > 1 ? parts.pop()?.toUpperCase() || "FILE" : "FILE";
   };
 
   return (
     <div
-      onClick={onClose}
+      onClick={handleBackdropClick}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md p-4 animate-in fade-in duration-150"
     >
       <div
+        role="dialog"
+        aria-modal="true"
         onClick={(e) => e.stopPropagation()}
         className="bg-[#1E1E1E] border border-[#3E3E3E] rounded-xl shadow-2xl flex flex-col w-full max-w-4xl h-[80vh] overflow-hidden relative"
       >
@@ -97,7 +121,7 @@ export function FilePreviewModal({
             <div className="min-w-0">
               <div className="flex items-center space-x-2">
                 <h3 className="text-sm font-semibold text-white truncate font-mono" title={preview?.name}>
-                  {preview ? preview.name.split("/").pop() : "File Preview"}
+                  {preview ? getLeafName(preview.name) : "File Preview"}
                 </h3>
                 {preview && (
                   <span className="text-[10px] font-mono uppercase bg-[#333333] text-[#A8A8A8] px-2 py-0.5 rounded border border-[#444444]">
@@ -123,7 +147,7 @@ export function FilePreviewModal({
 
           {/* Action Buttons */}
           <div className="flex items-center space-x-2">
-            {preview?.preview_type === "text" && (
+            {canShowTextControls && (
               <>
                 <button
                   type="button"
@@ -192,7 +216,7 @@ export function FilePreviewModal({
         )}
 
         {/* Preview Content Area */}
-        <div className="flex-1 overflow-auto bg-[#181818] relative custom-scrollbar">
+        <div className="flex-1 overflow-auto overscroll-contain bg-[#181818] relative custom-scrollbar">
           {isLoading ? (
             <div className="h-full flex flex-col items-center justify-center space-y-3 p-8 text-center">
               <div className="w-9 h-9 border-2 border-[#60CDFF] border-t-transparent rounded-full animate-spin" />
@@ -293,7 +317,8 @@ export function FilePreviewModal({
             (() => {
               const fileName = preview?.name || "";
               const cat = getFileCategory(fileName);
-              const ext = fileName.split(".").pop()?.toUpperCase() || "FILE";
+              const leaf = getLeafName(fileName);
+              const ext = leaf.includes(".") ? leaf.split(".").pop()?.toUpperCase() || "FILE" : "FILE";
 
               if (cat === "pdf") {
                 return (
@@ -304,7 +329,7 @@ export function FilePreviewModal({
                         <span>Adobe Acrobat PDF Document</span>
                       </div>
                       <h4 className="text-base font-semibold text-white font-mono break-all pt-1">
-                        {fileName.split("/").pop()}
+                        {getLeafName(fileName)}
                       </h4>
                       <p className="text-xs text-[#A8A8A8] leading-relaxed max-w-md mx-auto">
                         This is a compiled vector document. Bayzip has safely isolated and inspected the stream in memory with zero disk footprint.
@@ -342,7 +367,7 @@ export function FilePreviewModal({
                         <span>Microsoft Word Document</span>
                       </div>
                       <h4 className="text-base font-semibold text-white font-mono break-all pt-1">
-                        {fileName.split("/").pop()}
+                        {getLeafName(fileName)}
                       </h4>
                       <p className="text-xs text-[#A8A8A8] leading-relaxed max-w-md mx-auto">
                         This is a structured Microsoft Word document containing OpenXML formatting, styles, tables, and media.
@@ -380,7 +405,7 @@ export function FilePreviewModal({
                         <span>Microsoft Excel Spreadsheet</span>
                       </div>
                       <h4 className="text-base font-semibold text-white font-mono break-all pt-1">
-                        {fileName.split("/").pop()}
+                        {getLeafName(fileName)}
                       </h4>
                       <p className="text-xs text-[#A8A8A8] leading-relaxed max-w-md mx-auto">
                         This is a spreadsheet workbook containing grid worksheets, formulas, and tabular data.
@@ -418,7 +443,7 @@ export function FilePreviewModal({
                         <span>Microsoft PowerPoint Presentation</span>
                       </div>
                       <h4 className="text-base font-semibold text-white font-mono break-all pt-1">
-                        {fileName.split("/").pop()}
+                        {getLeafName(fileName)}
                       </h4>
                       <p className="text-xs text-[#A8A8A8] leading-relaxed max-w-md mx-auto">
                         This is a presentation deck containing slides, transitions, vector art, and graphics.
