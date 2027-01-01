@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Baymax005/Bayzip/releases"><img src="https://img.shields.io/badge/version-v3.0.5-0078D4?style=flat-square&logo=semver&logoColor=white" alt="Version v3.0.5" /></a>
+  <a href="https://github.com/Baymax005/Bayzip/releases"><img src="https://img.shields.io/badge/version-v3.0.6-0078D4?style=flat-square&logo=semver&logoColor=white" alt="Version v3.0.6" /></a>
   <a href="#windows-shell-integration"><img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6?style=flat-square&logo=windows11&logoColor=white" alt="Windows 10 | 11" /></a>
   <a href="https://v2.tauri.app/"><img src="https://img.shields.io/badge/Tauri-v2.0-FFC131?style=flat-square&logo=tauri&logoColor=black" alt="Tauri 2.0" /></a>
   <a href="src-tauri/Cargo.toml"><img src="https://img.shields.io/badge/Rust-2021%20Edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021 Edition" /></a>
@@ -61,7 +61,7 @@ Bayzip **v3.0.0** introduces a ground-up **Multi-Core, Storage-Aware Extraction 
 - **Single-Pass Cancellable System `tar.exe` Inspection (`extractor/system_tar.rs`)**:
   - Replaced three sequential `tar.exe` pre-scans with a single cancellable streaming `tar.exe -tvf` pass and fail-closed `parse_bsdtar_tvf_line` parser (rejecting symlinks, hardlinks, FIFOs, sockets, and device nodes mid-stream) plus fast `DirectoryCache` staged finalization.
 - **Expanded Verification**:
-  - Automated workspace Rust test suite expanded through **P0 security & shell bug fixes** (`zip 9.10.1`, junction containment, `QuickCompressWindow`, single-instance IPC, encrypted `.rar` rejection, fail-closed encryption) to **160 automated tests (`145` `bayzip_lib` + `12` `p0_acceptance_tests` + `3` `bayzip_shell`, `160/160 passing`)**, verified alongside `0` workspace Clippy warnings, `npm run build`, and `0` TypeScript errors.
+  - Automated workspace Rust test suite expanded through **v3.0.6** P0 security & shell bug fixes (`zip 9.10.1`, junction containment, `QuickCompressWindow`, single-instance IPC, encrypted `.rar` rejection, fail-closed encryption) to **160 automated tests (`145` `bayzip_lib` + `12` `p0_acceptance_tests` + `3` `bayzip_shell`, `160/160 passing`)**, verified alongside `0` workspace Clippy warnings, `npm run build`, and `0` TypeScript errors.
 
 ---
 

@@ -2,7 +2,7 @@
 
 All notable changes, version milestones, security fixes, and performance enhancements across Bayzip are documented in this file.
 
-## [Unreleased] - 2027-01-01
+## [v3.0.6] - 2027-01-01
 ### Security, Shell & Extraction Bug-Fix Patch (P0 Hardening)
 
 - **Symlink / Junction Containment (`R1`, `extractor/io.rs`, `extractor/system_tar.rs`, `extractor/utils.rs`)**:
