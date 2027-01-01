@@ -4,6 +4,7 @@ use std::fs::File;
 use std::hash::Hasher;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -141,9 +142,20 @@ pub fn create_output_file_fast(path: &Path, expected_size: u64) -> std::io::Resu
     Ok(file)
 }
 
+static BAYPART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generates a process- and call-unique `.baypart` temporary staging path for atomic file overwrites.
+pub fn make_unique_part_path(out_path: &Path) -> PathBuf {
+    let seq = BAYPART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut p = out_path.as_os_str().to_os_string();
+    p.push(format!(".{}.{}.baypart", pid, seq));
+    PathBuf::from(p)
+}
+
 /// Writes an in-memory file payload to disk.
 /// Uses direct sequential creation + cluster pre-allocation for brand-new files, and reserves
-/// `.baypart` + `safe_atomic_rename` for overwriting pre-existing paths.
+/// unique `.baypart` + `safe_atomic_rename` for overwriting pre-existing paths.
 pub fn write_file_payload(out_path: &Path, data: &[u8], file_existed: bool) -> Result<(), String> {
     if !file_existed {
         let mut out_file = match create_output_file_fast(out_path, data.len() as u64) {
@@ -165,11 +177,7 @@ pub fn write_file_payload(out_path: &Path, data: &[u8], file_existed: bool) -> R
         }
         Ok(())
     } else {
-        let part_path = {
-            let mut p = out_path.as_os_str().to_os_string();
-            p.push(".baypart");
-            PathBuf::from(p)
-        };
+        let part_path = make_unique_part_path(out_path);
 
         let mut out_file = match create_output_file_fast(&part_path, data.len() as u64) {
             Ok(f) => f,
@@ -257,46 +265,84 @@ impl DirectoryCache {
         &mut self,
         dir: &Path,
         dest_dir: &Path,
-        dest_was_empty: bool,
+        _dest_was_empty: bool,
         newly_created: &mut Vec<String>,
     ) -> Result<(), String> {
-        if dir == dest_dir || dir.as_os_str().is_empty() || self.created.contains(dir) {
+        if dir == dest_dir || dir.as_os_str().is_empty() {
+            return Ok(());
+        }
+        if !dir.starts_with(dest_dir) {
+            return Err(format!(
+                "Security violation: directory {:?} escapes destination root {:?}",
+                dir, dest_dir
+            ));
+        }
+        if self.created.contains(dir) {
             return Ok(());
         }
 
-        let mut missing = Vec::new();
+        let mut uncached = Vec::new();
         let mut cur = dir;
-        while cur != dest_dir && cur.starts_with(dest_dir) {
-            if self.created.contains(cur) {
-                break;
-            }
-            let existing_meta = if dest_was_empty {
-                None
-            } else {
-                std::fs::symlink_metadata(cur).ok()
-            };
-            if let Some(meta) = existing_meta {
-                if is_reparse_or_symlink(&meta) {
-                    return Err(format!(
-                        "Security violation: destination directory {:?} is a symlink or NTFS reparse point",
-                        cur
-                    ));
-                }
-                break;
-            }
-            missing.push(cur.to_path_buf());
+        while cur != dest_dir && cur.starts_with(dest_dir) && !self.created.contains(cur) {
+            uncached.push(cur.to_path_buf());
             match cur.parent() {
                 Some(p) => cur = p,
                 None => break,
             }
         }
 
-        self.ensure_dir(dir)
-            .map_err(|e| format!("Failed to create directory {:?}: {}", dir, e))?;
-
-        for created_dir in missing.into_iter().rev() {
-            newly_created.push(created_dir.to_string_lossy().to_string());
+        for anc in uncached.into_iter().rev() {
+            match std::fs::symlink_metadata(&anc) {
+                Ok(meta) => {
+                    if is_reparse_or_symlink(&meta) {
+                        return Err(format!(
+                            "Security violation: destination directory {:?} is a symlink or NTFS reparse point",
+                            anc
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "Failed to create directory {:?}: path exists and is not a directory",
+                            anc
+                        ));
+                    }
+                    self.created.insert(anc);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::create_dir(&anc) {
+                        Ok(()) => {
+                            self.created.insert(anc.clone());
+                            newly_created.push(anc.to_string_lossy().to_string());
+                        }
+                        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let meta = std::fs::symlink_metadata(&anc).map_err(|me| {
+                                format!("Failed to inspect directory {:?}: {}", anc, me)
+                            })?;
+                            if is_reparse_or_symlink(&meta) {
+                                return Err(format!(
+                                    "Security violation: destination directory {:?} is a symlink or NTFS reparse point",
+                                    anc
+                                ));
+                            }
+                            if !meta.is_dir() {
+                                return Err(format!(
+                                    "Failed to create directory {:?}: path exists and is not a directory",
+                                    anc
+                                ));
+                            }
+                            self.created.insert(anc);
+                        }
+                        Err(ce) => {
+                            return Err(format!("Failed to create directory {:?}: {}", anc, ce));
+                        }
+                    }
+                }
+                Err(e) => {
+                    return Err(format!("Failed to inspect directory {:?}: {}", anc, e));
+                }
+            }
         }
+
         Ok(())
     }
 
@@ -762,7 +808,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 
-        // 1. Read-only stale .baypart must not block atomic overwrite
+        // 1. Read-only stale .baypart must not block atomic overwrite with unique part paths
         let target = base.join("existing.txt");
         let part = base.join("existing.txt.baypart");
         std::fs::write(&target, b"old-data").unwrap();
@@ -773,7 +819,15 @@ mod tests {
 
         write_file_payload(&target, b"new-overwritten-data", true).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new-overwritten-data");
-        assert!(!part.exists());
+        // Clear readonly on manually planted stale .baypart so base cleanup succeeds
+        clear_readonly(&part);
+        let _ = std::fs::remove_file(&part);
+        let leftover_unique_parts = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".baypart"))
+            .count();
+        assert_eq!(leftover_unique_parts, 0);
 
         // 2. check_existing_target_safe returns Ok(false) on empty dest or missing file, Ok(true) on regular file
         assert!(!check_existing_target_safe(&target, true).unwrap());
@@ -819,5 +873,101 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_ensure_dir_tracked_rejects_intermediate_junction_with_preexisting_nested_dir() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_dir_cache_nested_junction");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let outside_real = base.join("outside_real");
+        let outside_nested = outside_real.join("nested");
+        let dest_dir = base.join("dest");
+        let sub_junction = dest_dir.join("sub");
+        std::fs::create_dir_all(&outside_nested).unwrap();
+        std::fs::create_dir_all(&dest_dir).unwrap();
+
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&sub_junction)
+            .arg(&outside_real)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed in test environment");
+
+        let mut cache = DirectoryCache::new();
+        cache.mark_existing(&dest_dir);
+        let mut newly = Vec::new();
+
+        // 1. Pre-existing nested regular dir through junction must be rejected
+        let err1 = cache
+            .ensure_dir_tracked(&dest_dir.join("sub\\nested"), &dest_dir, false, &mut newly)
+            .unwrap_err();
+        assert!(
+            err1.contains("Security violation"),
+            "Expected Security violation, got: {}",
+            err1
+        );
+        assert!(!cache.contains(&sub_junction));
+        assert!(!cache.contains(&dest_dir.join("sub\\nested")));
+        assert!(newly.is_empty());
+
+        // 2. Creating new leaf through junction/nested must also be rejected without creating outside dir
+        let err2 = cache
+            .ensure_dir_tracked(
+                &dest_dir.join("sub\\nested\\new_leaf"),
+                &dest_dir,
+                false,
+                &mut newly,
+            )
+            .unwrap_err();
+        assert!(
+            err2.contains("Security violation"),
+            "Expected Security violation, got: {}",
+            err2
+        );
+        assert!(!cache.contains(&sub_junction));
+        assert!(!cache.contains(&dest_dir.join("sub\\nested")));
+        assert!(!outside_nested.join("new_leaf").exists());
+        assert!(newly.is_empty());
+
+        // 3. Path escaping dest_dir must also fail closed
+        let err_escape = cache
+            .ensure_dir_tracked(&outside_real, &dest_dir, false, &mut newly)
+            .unwrap_err();
+        assert!(err_escape.contains("Security violation"));
+
+        let _ = std::fs::remove_dir(&sub_junction);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_make_unique_part_path_distinct_across_concurrent_calls() {
+        let target = Path::new("C:\\tmp\\example.bin");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let t = target.to_path_buf();
+                std::thread::spawn(move || {
+                    (0..16).map(|_| make_unique_part_path(&t)).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+
+        let mut seen = HashSet::new();
+        for h in handles {
+            for p in h.join().unwrap() {
+                let s = p.to_string_lossy().to_string();
+                assert!(s.starts_with("C:\\tmp\\example.bin."));
+                assert!(s.ends_with(".baypart"));
+                assert!(seen.insert(p), "Duplicate baypart path generated");
+            }
+        }
+        assert_eq!(seen.len(), 128);
     }
 }

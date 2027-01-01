@@ -4,6 +4,13 @@ use std::path::Path;
 use sevenz_rust2::Password;
 use crate::types::ArchiveFormat;
 
+pub const UNSUPPORTED_ENCRYPTED_RAR_MSG: &str =
+    "Unsupported archive feature: Encrypted RAR (.rar) archives cannot be decrypted or opened by Bayzip.";
+
+pub fn is_rar_archive(path: &Path) -> bool {
+    detect_archive_type(path) == ArchiveFormat::Rar
+}
+
 pub fn detect_archive_type(path: &Path) -> ArchiveFormat {
     if path.is_dir() {
         return ArchiveFormat::Unknown;
@@ -116,17 +123,28 @@ pub fn has_instant_bay_toc(p: &Path) -> bool {
 }
 
 fn check_rar4_encrypted(file: &mut File) -> bool {
-    let mut buf = [0u8; 4096];
-    let _ = file.seek(std::io::SeekFrom::Start(7));
-    let n = match file.read(&mut buf) {
-        Ok(n) => n,
+    let file_len = match file.metadata() {
+        Ok(m) => m.len(),
         Err(_) => return false,
     };
-    let mut offset = 0;
-    while offset + 7 <= n {
-        let head_type = buf[offset + 2];
-        let head_flags = u16::from_le_bytes([buf[offset + 3], buf[offset + 4]]);
-        let head_size = u16::from_le_bytes([buf[offset + 5], buf[offset + 6]]) as usize;
+    let mut pos: u64 = 7; // After RAR4 7-byte signature ("Rar!\x1a\x07\x00")
+    for _ in 0..250_000 {
+        let Some(hdr_end) = pos.checked_add(7) else {
+            break;
+        };
+        if hdr_end > file_len {
+            break;
+        }
+        if file.seek(std::io::SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut hdr = [0u8; 7];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let head_type = hdr[2];
+        let head_flags = u16::from_le_bytes([hdr[3], hdr[4]]);
+        let head_size = u16::from_le_bytes([hdr[5], hdr[6]]) as u64;
         if head_size < 7 {
             break;
         }
@@ -138,12 +156,49 @@ fn check_rar4_encrypted(file: &mut File) -> bool {
         if head_type == 0x74 && (head_flags & 0x0004) != 0 {
             return true;
         }
-        let add_size = if (head_flags & 0x8000) != 0 && offset + 11 <= n {
-            u32::from_le_bytes([buf[offset + 7], buf[offset + 8], buf[offset + 9], buf[offset + 10]]) as usize
+        // 0x7b is ENDARC_HEAD
+        if head_type == 0x7b {
+            break;
+        }
+
+        let Some(block_hdr_end) = pos.checked_add(head_size) else {
+            break;
+        };
+        if block_hdr_end > file_len {
+            break;
+        }
+
+        let add_size: u64 = if ((head_flags & 0x8000) != 0 || head_type == 0x74) && head_size >= 11
+        {
+            let mut low_buf = [0u8; 4];
+            if file.read_exact(&mut low_buf).is_err() {
+                break;
+            }
+            let low = u32::from_le_bytes(low_buf) as u64;
+            if head_type == 0x74 && (head_flags & 0x0100) != 0 && head_size >= 36 {
+                let Some(high_pos) = pos.checked_add(32) else {
+                    break;
+                };
+                if file.seek(std::io::SeekFrom::Start(high_pos)).is_err() {
+                    break;
+                }
+                let mut high_buf = [0u8; 4];
+                if file.read_exact(&mut high_buf).is_err() {
+                    break;
+                }
+                let high = u32::from_le_bytes(high_buf) as u64;
+                (high << 32) | low
+            } else {
+                low
+            }
         } else {
             0
         };
-        offset += head_size.saturating_add(add_size);
+
+        pos = match block_hdr_end.checked_add(add_size) {
+            Some(next) if next > pos => next,
+            _ => break,
+        };
     }
     false
 }
@@ -529,6 +584,84 @@ mod tests {
 
         let plain_7z = write_7z("plain.7z", None);
         assert!(!is_archive_encrypted(&plain_7z));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_check_rar4_encrypted_beyond_4kb_first_file() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_rar4_beyond_4kb");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let make_rar4_file_block = |flags: u16, pack_size: u32, payload: &[u8]| -> Vec<u8> {
+            let mut blk = vec![0u8; 32];
+            blk[2] = 0x74; // FILE_HEAD
+            blk[3..5].copy_from_slice(&flags.to_le_bytes());
+            blk[5..7].copy_from_slice(&32u16.to_le_bytes());
+            blk[7..11].copy_from_slice(&pack_size.to_le_bytes());
+            blk.extend_from_slice(payload);
+            blk
+        };
+
+        let mut rar4 = b"Rar!\x1a\x07\x00".to_vec();
+        // Plain MAIN_HEAD (7 bytes)
+        rar4.extend_from_slice(&[0x00, 0x00, 0x73, 0x00, 0x00, 0x07, 0x00]);
+        // File #1: unencrypted 8 KB payload (> 4096 bytes)
+        let payload1 = vec![0x41u8; 8192];
+        rar4.extend_from_slice(&make_rar4_file_block(0x8000, payload1.len() as u32, &payload1));
+        // File #2: encrypted (LHD_PASSWORD = 0x0004 | LONG_BLOCK = 0x8000)
+        rar4.extend_from_slice(&make_rar4_file_block(0x8004, 16, &[0xBBu8; 16]));
+        // ENDARC_HEAD (0x7b)
+        rar4.extend_from_slice(&[0x00, 0x00, 0x7b, 0x00, 0x00, 0x07, 0x00]);
+
+        let rar_path = base.join("large_then_encrypted.rar");
+        std::fs::write(&rar_path, &rar4).unwrap();
+        assert!(is_archive_encrypted(&rar_path));
+
+        // Unencrypted multi-file RAR4 (> 8 KB) must still return false
+        let mut plain_rar4 = b"Rar!\x1a\x07\x00".to_vec();
+        plain_rar4.extend_from_slice(&[0x00, 0x00, 0x73, 0x00, 0x00, 0x07, 0x00]);
+        plain_rar4.extend_from_slice(&make_rar4_file_block(0x8000, payload1.len() as u32, &payload1));
+        plain_rar4.extend_from_slice(&make_rar4_file_block(0x8000, 16, &[0xCCu8; 16]));
+        plain_rar4.extend_from_slice(&[0x00, 0x00, 0x7b, 0x00, 0x00, 0x07, 0x00]);
+        let plain_path = base.join("large_plain.rar");
+        std::fs::write(&plain_path, &plain_rar4).unwrap();
+        assert!(!is_archive_encrypted(&plain_path));
+
+        // LHD_LARGE (0x0100) with non-zero ATTR (0x20) at bytes 28..32 and HIGH_PACK_SIZE = 0 at 32..36
+        let make_lhd_large_block = |flags: u16, pack_size: u32, attr: u32, high_pack_size: u32, payload: &[u8]| -> Vec<u8> {
+            let mut blk = vec![0u8; 40];
+            blk[2] = 0x74; // FILE_HEAD
+            blk[3..5].copy_from_slice(&(flags | 0x0100 | 0x8000).to_le_bytes());
+            blk[5..7].copy_from_slice(&40u16.to_le_bytes());
+            blk[7..11].copy_from_slice(&pack_size.to_le_bytes());
+            blk[28..32].copy_from_slice(&attr.to_le_bytes());
+            blk[32..36].copy_from_slice(&high_pack_size.to_le_bytes());
+            blk.extend_from_slice(payload);
+            blk
+        };
+
+        let mut lhd_large_enc = b"Rar!\x1a\x07\x00".to_vec();
+        lhd_large_enc.extend_from_slice(&[0x00, 0x00, 0x73, 0x00, 0x00, 0x07, 0x00]);
+        lhd_large_enc.extend_from_slice(&make_lhd_large_block(0x0000, 64, 0x20, 0, &[0x55u8; 64]));
+        lhd_large_enc.extend_from_slice(&make_rar4_file_block(0x8004, 16, &[0xAAu8; 16]));
+        lhd_large_enc.extend_from_slice(&[0x00, 0x00, 0x7b, 0x00, 0x00, 0x07, 0x00]);
+        let lhd_large_enc_path = base.join("lhd_large_then_encrypted.rar");
+        std::fs::write(&lhd_large_enc_path, &lhd_large_enc).unwrap();
+        assert!(is_archive_encrypted(&lhd_large_enc_path));
+
+        let mut lhd_large_plain = b"Rar!\x1a\x07\x00".to_vec();
+        lhd_large_plain.extend_from_slice(&[0x00, 0x00, 0x73, 0x00, 0x00, 0x07, 0x00]);
+        lhd_large_plain.extend_from_slice(&make_lhd_large_block(0x0000, 64, 0x20, 0, &[0x55u8; 64]));
+        lhd_large_plain.extend_from_slice(&make_rar4_file_block(0x8000, 16, &[0xBBu8; 16]));
+        lhd_large_plain.extend_from_slice(&[0x00, 0x00, 0x7b, 0x00, 0x00, 0x07, 0x00]);
+        let lhd_large_plain_path = base.join("lhd_large_plain.rar");
+        std::fs::write(&lhd_large_plain_path, &lhd_large_plain).unwrap();
+        assert!(!is_archive_encrypted(&lhd_large_plain_path));
 
         let _ = std::fs::remove_dir_all(&base);
     }

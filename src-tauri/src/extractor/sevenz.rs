@@ -25,6 +25,7 @@ use crate::inspector::{
 use super::{current_extraction_token, is_extraction_cancelled};
 use super::io::{
     create_output_file_fast,
+    make_unique_part_path,
     open_random_read,
     open_sequential_read,
     write_file_payload,
@@ -222,9 +223,7 @@ fn stream_7z_entry_to_disk(
     mut on_chunk: impl FnMut(u64),
 ) -> Result<(), SevenzFailure> {
     let target_write_path: PathBuf = if effective_existed {
-        let mut p = out_path.as_os_str().to_os_string();
-        p.push(".baypart");
-        PathBuf::from(p)
+        make_unique_part_path(out_path)
     } else {
         out_path.to_path_buf()
     };

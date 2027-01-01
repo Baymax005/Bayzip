@@ -5,11 +5,24 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { BayzipLogo } from "./BayzipLogo";
 import { formatBytes } from "../utils/format";
-import { getArchiveStemName, getParentDirectory, joinExtractSubfolder } from "../utils/archive";
+import {
+  getArchiveStemName,
+  getParentDirectory,
+  isUnsupportedEncryptedRarError,
+  joinExtractSubfolder,
+} from "../utils/archive";
 import { ArchiveInfo, ExtractProgress, ExtractResult, StartupCommand } from "../types";
 import { APP_VERSION } from "../version";
 
 type MiniExtractState = "inspecting" | "password" | "extracting" | "done" | "error";
+
+function isMiniExtractAction(action?: string | null): boolean {
+  return (
+    action === "extract-here" ||
+    action === "extract-to-folder" ||
+    action === "mini-extract"
+  );
+}
 
 export function MiniExtractWindow() {
   const [state, setState] = useState<MiniExtractState>("inspecting");
@@ -41,7 +54,14 @@ export function MiniExtractWindow() {
   const activeExtractPromiseRef = useRef<Promise<unknown> | null>(null);
   const autoExitTimerRef = useRef<number | null>(null);
   const isExitingRef = useRef<boolean>(false);
+  const isCheckingCloseRef = useRef<boolean>(false);
+  const allowCloseRef = useRef<boolean>(false);
+  const isMountedRef = useRef<boolean>(true);
   const expectedSizeRef = useRef<number>(0);
+  const archiveQueueRef = useRef<string[]>([]);
+  const queueIndexRef = useRef<number>(0);
+  const stateRef = useRef<MiniExtractState>("inspecting");
+  stateRef.current = state;
 
   useEffect(() => {
     expectedSizeRef.current = expectedSize ?? 0;
@@ -100,32 +120,35 @@ export function MiniExtractWindow() {
     }
   }, [bytesExtracted, totalBytes, state]);
 
-  // Setup progress listener
+  // Close guard so Alt+F4 mid-extraction cancels cleanly and honors begin_window_close
+  const handleCancelRef = useRef<() => Promise<void>>(async () => {});
+  const handleExitRef = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
     let isMounted = true;
-    let unlisten: (() => void) | undefined;
+    let unlistenClose: (() => void) | undefined;
 
-    const setupListener = async () => {
-      const u = await listen<ExtractProgress>("extract_progress", (event) => {
-        if (!isMounted) return;
-        setPercent(event.payload.percent);
-        setCurrentFile(event.payload.current_file || "Extracting...");
-        setBytesExtracted(event.payload.bytes_extracted);
-        const reportedTotal = event.payload.total_bytes ?? 0;
-        setTotalBytes(reportedTotal > 0 ? reportedTotal : expectedSizeRef.current);
-      });
-      if (!isMounted) {
-        u();
-      } else {
-        unlisten = u;
-      }
-    };
-
-    setupListener();
+    getCurrentWindow()
+      .onCloseRequested(async (event) => {
+        if (allowCloseRef.current) return;
+        event.preventDefault();
+        if (stateRef.current === "extracting") {
+          await handleCancelRef.current();
+        } else {
+          await handleExitRef.current();
+        }
+      })
+      .then((fn) => {
+        if (isMounted) {
+          unlistenClose = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
 
     return () => {
       isMounted = false;
-      if (unlisten) unlisten();
+      if (unlistenClose) unlistenClose();
     };
   }, []);
 
@@ -139,6 +162,7 @@ export function MiniExtractWindow() {
     setArchivePath(target);
     const fname = target.split(/[/\\]/).pop() || "archive";
     setArchiveFilename(fname);
+    queueIndexRef.current = idx;
     setQueueIndex(idx);
 
     const parent = getParentDirectory(target);
@@ -170,8 +194,15 @@ export function MiniExtractWindow() {
         );
       }
     } catch (inspectErr) {
-      const errStr = String(inspectErr).toLowerCase();
-      if (errStr.includes("password") || errStr.includes("encrypt")) {
+      const errStr = String(inspectErr);
+      if (isUnsupportedEncryptedRarError(errStr)) {
+        setErrorMessage(errStr);
+        setState("error");
+      } else if (
+        errStr.toLowerCase().includes("password") ||
+        errStr.toLowerCase().includes("encrypt") ||
+        errStr.toLowerCase().includes("decrypt")
+      ) {
         setState("password");
       } else {
         await startExtraction(target, parent, shouldSubfolder, undefined, undefined, idx, queue);
@@ -181,46 +212,107 @@ export function MiniExtractWindow() {
 
   const didInitRef = useRef(false);
 
-  // Initialize from CLI arguments on mount
+  // Setup progress & single-instance listeners, then initialize strictly from consume_pending_commands
   useEffect(() => {
-    if (didInitRef.current) return;
-    didInitRef.current = true;
+    isMountedRef.current = true;
+    let isMounted = true;
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenSingleInstance: (() => void) | undefined;
 
-    const initFromCli = async () => {
-      try {
-        const cmd = await invoke<StartupCommand>("get_cli_args");
-        const isMiniAction =
-          cmd.action === "extract-here" ||
-          cmd.action === "extract-to-folder" ||
-          cmd.action === "mini-extract";
-        if (!isMiniAction) {
-          setErrorMessage("Mini extract window launched without a valid extract action.");
-          setState("error");
-          return;
+    const applyIncomingCommands = (commands: StartupCommand[]) => {
+      const validCommands = commands.filter(
+        (cmd) => cmd && isMiniExtractAction(cmd.action) && cmd.paths?.length > 0
+      );
+      if (validCommands.length === 0) return false;
+
+      const incoming = Array.from(
+        new Set(
+          validCommands.flatMap((c) => c.paths.map((p) => p.trim()).filter(Boolean))
+        )
+      );
+      if (incoming.length === 0) return false;
+
+      if (
+        archiveQueueRef.current.length === 0 ||
+        stateRef.current === "done" ||
+        stateRef.current === "error"
+      ) {
+        if (autoExitTimerRef.current !== null) {
+          window.clearTimeout(autoExitTimerRef.current);
+          autoExitTimerRef.current = null;
         }
-        if (!cmd.paths || cmd.paths.length === 0) {
-          setErrorMessage("No archive file provided to extract.");
-          setState("error");
-          return;
-        }
-
-        const queue = cmd.paths;
-        setArchiveQueue(queue);
-
-        // Decide subfolder extraction mode:
-        // If action is explicit "extract-here", do NOT create subfolder.
-        // Otherwise (e.g. "extract-to-folder" or default context menu), extract into subfolder.
-        const shouldSubfolder = cmd.action !== "extract-here";
+        const shouldSubfolder = validCommands[0].action !== "extract-here";
+        archiveQueueRef.current = incoming;
+        setArchiveQueue(incoming);
         setExtractToSubfolder(shouldSubfolder);
+        inspectAndBeginTarget(incoming[0], 0, incoming, shouldSubfolder);
+        return true;
+      }
 
-        await inspectAndBeginTarget(queue[0], 0, queue, shouldSubfolder);
+      const activeTail = archiveQueueRef.current.slice(queueIndexRef.current);
+      const toAppend = incoming.filter((p) => !activeTail.includes(p));
+      if (toAppend.length > 0) {
+        const nextQueue = [...archiveQueueRef.current, ...toAppend];
+        archiveQueueRef.current = nextQueue;
+        setArchiveQueue(nextQueue);
+      }
+      return true;
+    };
+
+    const setupAndInit = async () => {
+      const uProgress = await listen<ExtractProgress>("extract_progress", (event) => {
+        if (!isMounted) return;
+        setPercent(event.payload.percent);
+        setCurrentFile(event.payload.current_file || "Extracting...");
+        setBytesExtracted(event.payload.bytes_extracted);
+        const reportedTotal = event.payload.total_bytes ?? 0;
+        setTotalBytes(reportedTotal > 0 ? reportedTotal : expectedSizeRef.current);
+      });
+      if (!isMounted) {
+        uProgress();
+        return;
+      }
+      unlistenProgress = uProgress;
+
+      const uSingleInstance = await listen<StartupCommand>("single_instance_command", (event) => {
+        if (!isMounted || isExitingRef.current || !event.payload) return;
+        applyIncomingCommands([event.payload]);
+      });
+      if (!isMounted) {
+        uSingleInstance();
+        return;
+      }
+      unlistenSingleInstance = uSingleInstance;
+
+      if (didInitRef.current) return;
+      didInitRef.current = true;
+
+      try {
+        const pending = await invoke<StartupCommand[]>("consume_pending_commands", {
+          windowLabel: "mini-extract",
+        });
+        if (!isMounted) return;
+
+        const applied = Array.isArray(pending) && applyIncomingCommands(pending);
+        if (!applied) {
+          setErrorMessage("Mini extract window launched without a valid extract action or archive path.");
+          setState("error");
+        }
       } catch (err) {
+        if (!isMounted) return;
         setErrorMessage(String(err));
         setState("error");
       }
     };
 
-    initFromCli();
+    setupAndInit();
+
+    return () => {
+      isMounted = false;
+      isMountedRef.current = false;
+      if (unlistenProgress) unlistenProgress();
+      if (unlistenSingleInstance) unlistenSingleInstance();
+    };
   }, []);
 
   // Auto-focus input when in password mode
@@ -274,8 +366,9 @@ export function MiniExtractWindow() {
       setOutputDirectory(res.output_directory);
       setPassword("");
 
-      if (idx + 1 < queue.length) {
-        await inspectAndBeginTarget(queue[idx + 1], idx + 1, queue, subfolder);
+      const liveQueue = archiveQueueRef.current.length > 0 ? archiveQueueRef.current : queue;
+      if (idx + 1 < liveQueue.length) {
+        await inspectAndBeginTarget(liveQueue[idx + 1], idx + 1, liveQueue, subfolder);
         return;
       }
 
@@ -286,7 +379,7 @@ export function MiniExtractWindow() {
         revealItemInDir(res.output_directory).catch(() => {});
       }
 
-      // Automatically exit after a smooth 1.1s confirmation
+      // Automatically close window after a smooth 1.1s confirmation
       if (autoExitTimerRef.current !== null) {
         window.clearTimeout(autoExitTimerRef.current);
       }
@@ -300,7 +393,14 @@ export function MiniExtractWindow() {
       const errStr = String(err);
       if (/cancel+ed/i.test(errStr)) {
         handleExit();
-      } else if (errStr.toLowerCase().includes("password") || errStr.toLowerCase().includes("decrypt")) {
+      } else if (isUnsupportedEncryptedRarError(errStr)) {
+        setErrorMessage(errStr);
+        setState("error");
+      } else if (
+        errStr.toLowerCase().includes("password") ||
+        errStr.toLowerCase().includes("encrypt") ||
+        errStr.toLowerCase().includes("decrypt")
+      ) {
         setErrorMessage("Incorrect password. Please try again.");
         setPassword("");
         setState("password");
@@ -344,20 +444,54 @@ export function MiniExtractWindow() {
     }
     handleExit();
   };
+  handleCancelRef.current = handleCancel;
 
   const handleExit = async () => {
-    if (isExitingRef.current) return;
-    isExitingRef.current = true;
+    if (isExitingRef.current || isCheckingCloseRef.current) return;
+    isCheckingCloseRef.current = true;
     if (autoExitTimerRef.current !== null) {
       window.clearTimeout(autoExitTimerRef.current);
       autoExitTimerRef.current = null;
     }
-    try {
-      await invoke("exit_app");
-    } catch {
-      await getCurrentWindow().close().catch(() => {});
+
+    const okToClose = await invoke<boolean>("begin_window_close", {
+      windowLabel: "mini-extract",
+    }).catch(() => true);
+
+    if (!okToClose) {
+      isCheckingCloseRef.current = false;
+      const pending = await invoke<StartupCommand[]>("consume_pending_commands", {
+        windowLabel: "mini-extract",
+      }).catch(() => [] as StartupCommand[]);
+      if (!isMountedRef.current) return;
+      const valid = pending.filter(
+        (cmd) => cmd && isMiniExtractAction(cmd.action) && cmd.paths?.length > 0
+      );
+      if (valid.length > 0) {
+        const incoming = Array.from(
+          new Set(valid.flatMap((c) => c.paths.map((p) => p.trim()).filter(Boolean)))
+        );
+        if (incoming.length > 0) {
+          const shouldSubfolder = valid[0].action !== "extract-here";
+          archiveQueueRef.current = incoming;
+          setArchiveQueue(incoming);
+          setExtractToSubfolder(shouldSubfolder);
+          inspectAndBeginTarget(incoming[0], 0, incoming, shouldSubfolder);
+          return;
+        }
+      }
+      await invoke<boolean>("begin_window_close", {
+        windowLabel: "mini-extract",
+      }).catch(() => true);
+      isCheckingCloseRef.current = true;
     }
+
+    isCheckingCloseRef.current = false;
+    isExitingRef.current = true;
+    allowCloseRef.current = true;
+    await getCurrentWindow().close().catch(() => {});
   };
+  handleExitRef.current = handleExit;
 
   const handleMinimize = async () => {
     try {

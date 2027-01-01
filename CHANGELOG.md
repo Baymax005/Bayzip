@@ -2,6 +2,28 @@
 
 All notable changes, version milestones, security fixes, and performance enhancements across Bayzip are documented in this file.
 
+## [Unreleased] - 2027-01-01
+### Security, Shell & Extraction Bug-Fix Patch (P0 Hardening)
+
+- **Symlink / Junction Containment (`R1`, `extractor/io.rs`, `extractor/system_tar.rs`, `extractor/utils.rs`)**:
+  - Fixed `DirectoryCache::ensure_dir_tracked` to verify all uncached ancestor directories top-down with `symlink_metadata` + `is_reparse_or_symlink` (removing the early `break;` escape bypass).
+  - Added pre-extraction ancestor and target reparse checks in `system_tar.rs` direct mode (`!use_staging`) and staged finalization, set `stdin(Stdio::null())`, made `-tvf` parsing fail closed (no `-tf`/`-xvf` fallback), and aborted fallback on security violations.
+- **Windows 11 Shell Registration Decoupling (`R2`, `registry.rs`)**:
+  - Decoupled loose `AppxManifest.xml` registration failures via `finalize_registration_pipeline` so `notify_shell_associations_changed()`, `ie4uinit.exe -show`, and `registration_stamp.txt` still execute on non-Developer-Mode PCs without endless startup re-syncing.
+  - Guarded `Remove-AppxPackage` with `is_windows_11()`.
+- **Quick-Compress HUD & Multi-Select / Concurrency Safety (`R3`, `main.rs`, `lib.rs`, `types.rs`, `compressor/mod.rs`, `registry.rs`, `extractor/*`, `QuickCompressWindow.tsx`, `capabilities/quick-compress.json`)**:
+  - Routed `--quick-compress` through a dedicated `QuickCompressWindow` progress HUD with atomic collision-checked archive creation (`OpenOptions::create_new(true)`), relative `.`/`..` canonicalization, and `Drive_<LETTER>` drive-root handling.
+  - Added `"MultiSelectModel"="Player"`, Windows named kernel mutex (`Local\Bayzip_RegistrySync_Mutex`), `tauri-plugin-single-instance` (`2.5.5`) with atomic queuing & close handshake, race-safe destination folder allocation (`allocate_unique_destination_dir`), and PID/sequence-scoped `.baypart` temp paths (`make_unique_part_path`).
+- **ZIP Crate Upgrade (CVE-2026-115906) & Authenticated Preview (`R4`, `Cargo.toml`, `Cargo.lock`, `inspector/zip.rs`, `extractor/zip.rs`, `compressor/zip.rs`, `tester.rs`)**:
+  - Upgraded `zip` from `2.4.2` to `9.10.1` addressing CVE-2026-115906.
+  - Updated `preview_zip_entry_bytes` to drain entries to EOF (up to `512 MiB`) so WinZip AES HMAC-SHA1-80 and CRC32 authentication are verified before returning plaintext (zeroizing buffers on error/tamper/truncation).
+- **Encrypted RAR Rejection & Fail-Closed Encryption IPC (`R5`, `inspector/*`, `extractor/mod.rs`, `tester.rs`, `compressor/*`, `src/utils/archive.ts`, `App.tsx`, `MiniExtractWindow.tsx`)**:
+  - Added sequential RAR4/RAR5 encryption detection to immediately reject encrypted `.rar` archives (`UNSUPPORTED_ENCRYPTED_RAR_MSG`) without password prompt loops.
+  - Enforced fail-closed encryption guards (`resolve_effective_encryption` + engine checks) so `encryption="aes256"` with missing/whitespace password fails and `encryption="none"` never encrypts.
+
+### Verification
+- Verified **160/160 automated workspace tests passing** (`145` `bayzip_lib` + `12` `p0_acceptance_tests` + `3` `bayzip_shell`), `0` Clippy warnings, `tsc --noEmit` (`0` errors), and `npm run build` passing.
+
 ## [v3.0.5] - 2026-12-30
 ### Phase 4 Release — Frontend Races, IPC Contracts & UI Polish
 

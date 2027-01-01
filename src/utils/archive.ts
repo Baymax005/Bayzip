@@ -25,6 +25,10 @@ export function isArchiveFile(filePath: string): boolean {
   return ARCHIVE_EXTS.some((ext) => lower.endsWith(ext));
 }
 
+export function isUnsupportedEncryptedRarError(msg?: string | null): boolean {
+  return Boolean(msg && /unsupported archive feature|encrypted rar/i.test(msg));
+}
+
 /**
  * Utility helper for archive filename stem extraction
  */

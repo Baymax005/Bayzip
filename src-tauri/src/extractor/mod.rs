@@ -32,10 +32,13 @@ use crate::types::{ArchiveFormat, ExtractResponse, ExtractProgress, TaskCancelTo
 use crate::priority::ScopedPriorityGuard;
 use crate::inspector::{
     detect_archive_type,
+    is_archive_encrypted,
+    is_rar_archive,
     archive_stem_name,
     inspect_archive,
     has_single_root_dir,
     get_single_root_dir,
+    UNSUPPORTED_ENCRYPTED_RAR_MSG,
 };
 
 thread_local! {
@@ -159,6 +162,9 @@ pub fn universal_extract(
     app: Option<&AppHandle>,
     excluded: Option<&std::collections::HashSet<String>>,
 ) -> Result<Vec<String>, String> {
+    if is_rar_archive(archive_path) && is_archive_encrypted(archive_path) {
+        return Err(UNSUPPORTED_ENCRYPTED_RAR_MSG.to_string());
+    }
     let format = detect_archive_type(archive_path);
     match format {
         ArchiveFormat::Bay => {
@@ -248,6 +254,26 @@ pub fn extract_archive_sync(
     extract_to_subfolder: Option<bool>,
     excluded_paths: Option<Vec<String>>,
 ) -> Result<ExtractResponse, String> {
+    extract_archive_inner(
+        Some(&app),
+        archive_path,
+        destination,
+        password,
+        expected_size,
+        extract_to_subfolder,
+        excluded_paths,
+    )
+}
+
+pub(crate) fn extract_archive_inner(
+    app: Option<&AppHandle>,
+    archive_path: String,
+    destination: Option<String>,
+    password: Option<String>,
+    expected_size: Option<u64>,
+    extract_to_subfolder: Option<bool>,
+    excluded_paths: Option<Vec<String>>,
+) -> Result<ExtractResponse, String> {
     let _task_guard = ExtractionTaskGuard::new();
     reset_extraction_cancel_flag();
     let _priority_guard = ScopedPriorityGuard::new();
@@ -255,6 +281,9 @@ pub fn extract_archive_sync(
     let path = Path::new(&archive_path);
     if !path.exists() {
         return Err("Archive file does not exist".into());
+    }
+    if is_rar_archive(path) && is_archive_encrypted(path) {
+        return Err(UNSUPPORTED_ENCRYPTED_RAR_MSG.to_string());
     }
 
     let start_time = Instant::now();
@@ -283,15 +312,15 @@ pub fn extract_archive_sync(
     };
 
     let use_subfolder = extract_to_subfolder.unwrap_or(true);
-    let dest_dir = if let Some(custom_dest) = destination.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let (dest_dir, allocated_new_dir) = if let Some(custom_dest) = destination.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(custom_dest);
         if !use_subfolder {
-            p
+            (p, false)
         } else if rar_single_root_match {
             if p.file_name().and_then(|s| s.to_str()).map(|n| n.eq_ignore_ascii_case(&stem)).unwrap_or(false) {
-                p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| parent.to_path_buf())
+                (p.parent().map(|d| d.to_path_buf()).unwrap_or_else(|| parent.to_path_buf()), false)
             } else {
-                p
+                (p, false)
             }
         } else {
             // If the user or frontend selected a destination folder, we only resolve a unique name
@@ -303,15 +332,15 @@ pub fn extract_archive_sync(
                 .unwrap_or(false);
 
             if is_stem_folder {
-                resolve_unique_folder_name(&p)
+                (allocate_unique_destination_dir(&p)?, true)
             } else {
-                p
+                (p, false)
             }
         }
     } else if !use_subfolder || rar_single_root_match {
-        parent.to_path_buf()
+        (parent.to_path_buf(), false)
     } else {
-        resolve_unique_folder_name(&parent.join(&stem))
+        (allocate_unique_destination_dir(&parent.join(&stem))?, true)
     };
 
     let target_folder = if rar_single_root_match {
@@ -319,20 +348,24 @@ pub fn extract_archive_sync(
     } else {
         dest_dir.clone()
     };
-    let target_folder_existed_before = target_folder.exists();
+    let created_new_target_folder = if rar_single_root_match {
+        !target_folder.exists()
+    } else {
+        allocated_new_dir
+    };
     let pwd_ref = password.as_deref();
 
     let excluded_set: Option<std::collections::HashSet<String>> =
         excluded_paths.and_then(crate::inspector::build_excluded_set);
 
-    let res = universal_extract(path, &dest_dir, pwd_ref, expected_size, Some(&app), excluded_set.as_ref());
+    let res = universal_extract(path, &dest_dir, pwd_ref, expected_size, app, excluded_set.as_ref());
 
     let extracted_files = match res {
         Ok(files) => files,
         Err(e) => {
             // User requested cancellation or fatal error occurred:
-            // Clean up the half-extracted folder if it was newly created for this extraction!
-            if !target_folder_existed_before && target_folder.exists() {
+            // Clean up the half-extracted folder ONLY if it was newly created for this extraction!
+            if created_new_target_folder && target_folder.exists() {
                 for _ in 0..5 {
                     if std::fs::remove_dir_all(&target_folder).is_ok() {
                         break;
@@ -360,12 +393,14 @@ pub fn extract_archive_sync(
             .sum()
     };
 
-    let _ = app.emit("extract_progress", ExtractProgress {
-        percent: 100.0,
-        current_file: "Completed".into(),
-        bytes_extracted: total_final_bytes,
-        total_bytes: total_final_bytes,
-    });
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("extract_progress", ExtractProgress {
+            percent: 100.0,
+            current_file: "Completed".into(),
+            bytes_extracted: total_final_bytes,
+            total_bytes: total_final_bytes,
+        });
+    }
 
     let mut final_output_dir = target_folder;
     if !extracted_files.is_empty() {
@@ -403,6 +438,9 @@ pub fn headless_extract_here(archive_path: &str) -> Result<(), String> {
     if !p.exists() {
         return Err("Archive file does not exist".into());
     }
+    if is_rar_archive(p) && is_archive_encrypted(p) {
+        return Err(UNSUPPORTED_ENCRYPTED_RAR_MSG.to_string());
+    }
     let parent = p.parent().unwrap_or_else(|| Path::new("."));
     universal_extract(p, parent, None, None, None, None)?;
 
@@ -424,6 +462,9 @@ pub fn headless_extract_to_subfolder(archive_path: &str) -> Result<(), String> {
     if !p.exists() {
         return Err("Archive file does not exist".into());
     }
+    if is_rar_archive(p) && is_archive_encrypted(p) {
+        return Err(UNSUPPORTED_ENCRYPTED_RAR_MSG.to_string());
+    }
     let parent = p.parent().unwrap_or_else(|| Path::new("."));
 
     // Check if the archive already contains a single root directory wrapping all files
@@ -433,18 +474,17 @@ pub fn headless_extract_to_subfolder(archive_path: &str) -> Result<(), String> {
         false
     };
 
-    let dest = if has_single_root {
-        parent.to_path_buf()
+    let (dest, created_new_target_folder) = if has_single_root {
+        (parent.to_path_buf(), false)
     } else {
         let stem = archive_stem_name(p);
-        let d = resolve_unique_folder_name(&parent.join(&stem));
-        let _ = std::fs::create_dir_all(&d);
-        d
+        let d = allocate_unique_destination_dir(&parent.join(&stem))?;
+        (d, true)
     };
 
     if let Err(e) = universal_extract(p, &dest, None, None, None, None) {
-        // If extraction failed and we created a subfolder, clean it up completely
-        if !has_single_root {
+        // If extraction failed and we newly allocated a subfolder, clean it up completely
+        if created_new_target_folder && dest.exists() {
             let _ = std::fs::remove_dir_all(&dest);
         }
         return Err(e);
@@ -505,5 +545,97 @@ mod tests {
             record_extracted_bytes(512);
             assert_eq!(guard2.bytes_extracted(), 512);
         }
+    }
+
+    fn write_encrypted_7z_fixture(path: &Path, pwd: &str) {
+        let f = std::fs::File::create(path).unwrap();
+        let mut sz = sevenz_rust2::ArchiveWriter::new(f).unwrap();
+        sz.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(pwd.into()).into(),
+            sevenz_rust2::encoder_options::Lzma2Options::from_level(1).into(),
+        ]);
+        sz.set_encrypt_header(true);
+        let entry = sevenz_rust2::ArchiveEntry::new_file("inner.txt");
+        sz.push_archive_entry(entry, Some(std::io::Cursor::new(b"secret payload".as_slice())))
+            .unwrap();
+        sz.finish().unwrap();
+    }
+
+    #[test]
+    fn test_failed_extraction_preserves_preexisting_dir_and_cleans_newly_allocated_subfolder() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_extract_cleanup_ownership");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let archive_path = base.join("locked.7z");
+        write_encrypted_7z_fixture(&archive_path, "CorrectPass!1");
+        let archive_str = archive_path.to_string_lossy().to_string();
+
+        // 1. Pre-existing non-stem destination directory with existing user file must NEVER be deleted on failure
+        let existing_dest = base.join("Downloads");
+        std::fs::create_dir_all(&existing_dest).unwrap();
+        let keep_file = existing_dest.join("keep.txt");
+        std::fs::write(&keep_file, b"important user data").unwrap();
+
+        let err1 = extract_archive_inner(
+            None,
+            archive_str.clone(),
+            Some(existing_dest.to_string_lossy().to_string()),
+            Some("WrongPass".to_string()),
+            None,
+            Some(true),
+            None,
+        )
+        .unwrap_err();
+        assert!(err1.to_lowercase().contains("password"));
+        assert!(existing_dest.exists());
+        assert_eq!(std::fs::read(&keep_file).unwrap(), b"important user data");
+
+        // 2. extract_to_subfolder = false into parent dir must NEVER delete parent dir
+        let parent_keep = base.join("parent_keep.txt");
+        std::fs::write(&parent_keep, b"stay").unwrap();
+        let err2 = extract_archive_inner(
+            None,
+            archive_str.clone(),
+            None,
+            Some("WrongPass".to_string()),
+            None,
+            Some(false),
+            None,
+        )
+        .unwrap_err();
+        assert!(err2.to_lowercase().contains("password"));
+        assert!(base.exists());
+        assert_eq!(std::fs::read(&parent_keep).unwrap(), b"stay");
+
+        // 3. Pre-existing stem folder `locked` must stay untouched while newly allocated `locked (1)` is cleaned up on error
+        let preexisting_stem = base.join("locked");
+        std::fs::create_dir_all(&preexisting_stem).unwrap();
+        let stem_keep = preexisting_stem.join("old.txt");
+        std::fs::write(&stem_keep, b"old content").unwrap();
+
+        let err3 = headless_extract_to_subfolder(&archive_str).unwrap_err();
+        assert!(err3.to_lowercase().contains("password"));
+        assert_eq!(std::fs::read(&stem_keep).unwrap(), b"old content");
+        assert!(!base.join("locked (1)").exists());
+
+        let err4 = extract_archive_inner(
+            None,
+            archive_str,
+            None,
+            Some("WrongPass".to_string()),
+            None,
+            Some(true),
+            None,
+        )
+        .unwrap_err();
+        assert!(err4.to_lowercase().contains("password"));
+        assert_eq!(std::fs::read(&stem_keep).unwrap(), b"old content");
+        assert!(!base.join("locked (1)").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

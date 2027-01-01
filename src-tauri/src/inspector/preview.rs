@@ -3,7 +3,9 @@ use std::io::Read;
 use std::path::Path;
 
 use crate::types::{ArchiveEntryPreview, ArchiveFormat};
-use super::format::detect_archive_type;
+use super::format::{
+    detect_archive_type, is_archive_encrypted, is_rar_archive, UNSUPPORTED_ENCRYPTED_RAR_MSG,
+};
 use super::bay::preview_bay_entry_bytes;
 use super::zip::preview_zip_entry_bytes;
 use super::sevenz::preview_7z_entry_bytes;
@@ -44,6 +46,9 @@ pub fn preview_archive_entry_sync(
     let p = Path::new(archive_path);
     if !p.exists() {
         return Err("Archive file not found".into());
+    }
+    if is_rar_archive(p) && is_archive_encrypted(p) {
+        return Err(UNSUPPORTED_ENCRYPTED_RAR_MSG.to_string());
     }
 
     let ext = extract_entry_ext(entry_name);

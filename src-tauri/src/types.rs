@@ -26,9 +26,10 @@ pub struct SystemSpecs {
     pub cpu_cores: usize,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct StartupCommand {
     pub action: Option<String>,
+    pub format: Option<String>,
     pub paths: Vec<String>,
 }
 

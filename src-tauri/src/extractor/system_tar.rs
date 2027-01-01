@@ -218,7 +218,140 @@ struct SystemTarInspection {
     total_entries: usize,
     included_entries: usize,
     total_uncompressed_bytes: u64,
-    had_unparseable: bool,
+}
+
+/// Validates every ancestor component top-down and the final candidate path inside `dest_dir`
+/// via `symlink_metadata` + `is_reparse_or_symlink` before direct-mode `tar.exe -xvf` runs.
+pub(crate) fn verify_direct_target_path_safe(
+    dest_dir: &Path,
+    safe_rel: &Path,
+    verified_dirs: &mut HashSet<PathBuf>,
+    preexisting_paths: &mut HashSet<String>,
+) -> Result<(), String> {
+    let components: Vec<_> = safe_rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    if components.is_empty() {
+        return Ok(());
+    }
+
+    let mut cur = dest_dir.to_path_buf();
+    let last_idx = components.len() - 1;
+    for (idx, comp) in components.into_iter().enumerate() {
+        cur.push(comp);
+        let is_candidate = idx == last_idx;
+        if !is_candidate && verified_dirs.contains(&cur) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if super::io::is_reparse_or_symlink(&meta) {
+                    return Err(format!(
+                        "Security violation: destination path {:?} is a symlink or NTFS reparse point",
+                        cur
+                    ));
+                }
+                if !is_candidate {
+                    if meta.is_dir() {
+                        verified_dirs.insert(cur.clone());
+                    } else {
+                        return Err(format!(
+                            "Failed to prepare destination path {:?}: ancestor is not a directory",
+                            cur
+                        ));
+                    }
+                } else {
+                    if meta.is_dir() {
+                        verified_dirs.insert(cur.clone());
+                    }
+                    preexisting_paths.insert(normalize_fs_key(&cur));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                break;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect destination path {:?}: {}",
+                    cur, e
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn process_tvf_inspection_line(
+    raw_line: &str,
+    dest_dir: &Path,
+    dest_was_empty: bool,
+    has_exclusions: bool,
+    excluded: Option<&HashSet<String>>,
+    verified_dirs: &mut HashSet<PathBuf>,
+    inspection: &mut SystemTarInspection,
+) -> Result<(), String> {
+    match parse_bsdtar_tvf_line(raw_line)? {
+        TvfLineResult::Empty => Ok(()),
+        TvfLineResult::Unparseable => Err(format!(
+            "Security violation: unparseable tar listing line '{}' — refusing unsafe extraction.",
+            raw_line.trim()
+        )),
+        TvfLineResult::Entry {
+            raw_name,
+            size,
+            is_dir,
+        } => {
+            let clean = raw_name.replace('\\', "/");
+            if clean == "." || clean == "./" {
+                return Ok(());
+            }
+            let Some(safe_path) = sanitize_archive_path(&clean) else {
+                return Err(format!(
+                    "Security violation: archive entry '{}' contains dangerous path or traversal pattern. Extraction aborted.",
+                    raw_name
+                ));
+            };
+            if safe_path.as_os_str().is_empty() {
+                return Ok(());
+            }
+
+            inspection.total_entries += 1;
+            if !is_path_excluded(&clean, excluded) {
+                inspection.included_entries += 1;
+            }
+            inspection.total_uncompressed_bytes =
+                inspection.total_uncompressed_bytes.saturating_add(size);
+
+            if !is_dir {
+                inspection
+                    .entry_sizes
+                    .insert(normalize_fs_key(&safe_path), size);
+            }
+
+            if !dest_was_empty {
+                if !has_exclusions {
+                    verify_direct_target_path_safe(
+                        dest_dir,
+                        &safe_path,
+                        verified_dirs,
+                        &mut inspection.preexisting_paths,
+                    )?;
+                } else {
+                    let candidate = dest_dir.join(&safe_path);
+                    if std::fs::symlink_metadata(&candidate).is_ok() {
+                        inspection
+                            .preexisting_paths
+                            .insert(normalize_fs_key(&candidate));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn run_tar_streaming_lines(
@@ -233,6 +366,7 @@ fn run_tar_streaming_lines(
     cmd.env("LANG", "C");
     #[cfg(target_os = "windows")]
     cmd.creation_flags(crate::priority::get_child_process_creation_flags());
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -343,113 +477,27 @@ fn inspect_archive_with_system_tar(
         total_entries: 0,
         included_entries: 0,
         total_uncompressed_bytes: 0,
-        had_unparseable: false,
     };
+    let has_exclusions = excluded.is_some_and(|set| !set.is_empty());
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
     let archive_arg = archive_path.to_string_lossy().to_string();
 
     run_tar_streaming_lines(
         &["-tvf", &archive_arg],
         "Failed to inspect archive with system tar",
         "System tar archive inspection failed",
-        |raw_line| match parse_bsdtar_tvf_line(raw_line)? {
-            TvfLineResult::Empty => Ok(()),
-            TvfLineResult::Unparseable => {
-                inspection.had_unparseable = true;
-                Ok(())
-            }
-            TvfLineResult::Entry {
-                raw_name,
-                size,
-                is_dir,
-            } => {
-                let clean = raw_name.replace('\\', "/");
-                if clean == "." || clean == "./" {
-                    return Ok(());
-                }
-                let Some(safe_path) = sanitize_archive_path(&clean) else {
-                    return Err(format!(
-                        "Security violation: archive entry '{}' contains dangerous path or traversal pattern. Extraction aborted.",
-                        raw_name
-                    ));
-                };
-                if safe_path.as_os_str().is_empty() {
-                    return Ok(());
-                }
-
-                inspection.total_entries += 1;
-                if !is_path_excluded(&clean, excluded) {
-                    inspection.included_entries += 1;
-                }
-                inspection.total_uncompressed_bytes =
-                    inspection.total_uncompressed_bytes.saturating_add(size);
-
-                if !is_dir {
-                    inspection
-                        .entry_sizes
-                        .insert(normalize_fs_key(&safe_path), size);
-                }
-
-                if !dest_was_empty {
-                    let candidate = dest_dir.join(&safe_path);
-                    if std::fs::symlink_metadata(&candidate).is_ok() {
-                        inspection
-                            .preexisting_paths
-                            .insert(normalize_fs_key(&candidate));
-                    }
-                }
-                Ok(())
-            }
+        |raw_line| {
+            process_tvf_inspection_line(
+                raw_line,
+                dest_dir,
+                dest_was_empty,
+                has_exclusions,
+                excluded,
+                &mut verified_dirs,
+                &mut inspection,
+            )
         },
     )?;
-
-    // Fail-closed fallback ONLY if an unusual -tvf line format appeared: verify raw paths via -tf
-    // and force staged extraction so symlink_metadata/reparse guards validate every extracted file.
-    if inspection.had_unparseable {
-        inspection.preexisting_paths.clear();
-        inspection.entry_sizes.clear();
-        inspection.total_entries = 0;
-        inspection.included_entries = 0;
-        inspection.total_uncompressed_bytes = 0;
-
-        run_tar_streaming_lines(
-            &["-tf", &archive_arg],
-            "Failed to inspect archive with system tar",
-            "System tar archive inspection failed",
-            |raw_line| {
-                let trimmed = raw_line.trim_end_matches(['\r', '\n']);
-                if trimmed.trim().is_empty() {
-                    return Ok(());
-                }
-                let clean = trimmed.replace('\\', "/");
-                if clean == "." || clean == "./" {
-                    return Ok(());
-                }
-                let Some(safe_path) = sanitize_archive_path(&clean) else {
-                    return Err(format!(
-                        "Security violation: archive entry '{}' contains dangerous path or traversal pattern. Extraction aborted.",
-                        trimmed
-                    ));
-                };
-                if safe_path.as_os_str().is_empty() {
-                    return Ok(());
-                }
-
-                inspection.total_entries += 1;
-                if !is_path_excluded(&clean, excluded) {
-                    inspection.included_entries += 1;
-                }
-                if !dest_was_empty {
-                    let candidate = dest_dir.join(&safe_path);
-                    if std::fs::symlink_metadata(&candidate).is_ok() {
-                        inspection
-                            .preexisting_paths
-                            .insert(normalize_fs_key(&candidate));
-                    }
-                }
-                Ok(())
-            },
-        )?;
-    }
 
     Ok(inspection)
 }
@@ -516,14 +564,13 @@ fn finalize_staged_extraction_inner(
                         newly_created,
                     )?;
                 } else {
+                    dir_cache.ensure_dir_tracked(
+                        &target_path,
+                        dest_dir,
+                        false,
+                        newly_created,
+                    )?;
                     super::io::check_existing_target_safe(&target_path, false)?;
-                    dir_cache.ensure_dir(&target_path).map_err(|e| {
-                        format!(
-                            "Failed preparing directory '{}': {}",
-                            target_path.display(),
-                            e
-                        )
-                    })?;
                 }
                 dir_stack.push(rel_path);
             } else if ft.is_file() {
@@ -617,9 +664,9 @@ pub fn extract_with_system_tar(
         archive_size.max(1)
     };
 
-    // Isolate excluded or unparseable-listing extractions in a same-volume staging folder so bsdtar
-    // case/glob differences or unknown entry types can never bypass symlink/reparse guards.
-    let use_staging = has_exclusions || inspection.had_unparseable;
+    // Isolate excluded extractions in a same-volume staging folder so bsdtar case/glob
+    // differences can never bypass symlink/reparse guards.
+    let use_staging = has_exclusions;
     let mut staging_guard = StagingDirGuard(None);
     let extract_target: PathBuf = if use_staging {
         let stamp = std::time::SystemTime::now()
@@ -657,6 +704,7 @@ pub fn extract_with_system_tar(
     cmd.env("LANG", "C");
     #[cfg(target_os = "windows")]
     cmd.creation_flags(crate::priority::get_child_process_creation_flags());
+    cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::piped());
 
@@ -1132,6 +1180,130 @@ mod tests {
         assert!(slip_err.contains("Security violation"));
         assert!(!base.join("escape.txt").exists());
         assert!(!dest_slip.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_system_tar_direct_mode_rejects_preexisting_target_and_ancestor_junctions() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_system_tar_direct_junctions");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let outside_dir = base.join("outside_dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_sentinel = outside_dir.join("target.txt");
+        std::fs::write(&outside_sentinel, b"untouched-outside").unwrap();
+
+        // Build a valid tar containing "sub/target.txt" and "direct_link/payload.txt"
+        let tar_path = base.join("payload.tar");
+        {
+            let mut builder = tar::Builder::new(Vec::new());
+            let mut hdr = tar::Header::new_gnu();
+            let data = b"malicious-overwrite";
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, "sub/target.txt", &data[..]).unwrap();
+            std::fs::write(&tar_path, builder.into_inner().unwrap()).unwrap();
+        }
+
+        // Case 1: Pre-existing target directory itself is an NTFS junction
+        let dest_target_junc = base.join("dest_target_junc");
+        std::fs::create_dir_all(dest_target_junc.join("sub")).unwrap();
+        let target_junc = dest_target_junc.join("sub").join("target.txt");
+        let st1 = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&target_junc)
+            .arg(&outside_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st1.success(), "mklink /J failed in test environment");
+
+        let _guard1 = ExtractionTaskGuard::new();
+        let err1 = extract_with_system_tar(&tar_path, &dest_target_junc, None, None).unwrap_err();
+        assert!(err1.contains("Security violation"), "got: {}", err1);
+        assert_eq!(
+            std::fs::read_to_string(&outside_sentinel).unwrap(),
+            "untouched-outside"
+        );
+        drop(_guard1);
+        let _ = std::fs::remove_dir(&target_junc);
+
+        // Case 2: Intermediate ancestor directory inside dest_dir is an NTFS junction
+        let dest_anc_junc = base.join("dest_anc_junc");
+        std::fs::create_dir_all(&dest_anc_junc).unwrap();
+        let anc_junc = dest_anc_junc.join("sub");
+        let st2 = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&anc_junc)
+            .arg(&outside_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st2.success(), "mklink /J failed in test environment");
+
+        let _guard2 = ExtractionTaskGuard::new();
+        let err2 = extract_with_system_tar(&tar_path, &dest_anc_junc, None, None).unwrap_err();
+        assert!(err2.contains("Security violation"), "got: {}", err2);
+        assert_eq!(
+            std::fs::read_to_string(&outside_sentinel).unwrap(),
+            "untouched-outside"
+        );
+        drop(_guard2);
+        let _ = std::fs::remove_dir(&anc_junc);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_system_tar_unparseable_tvf_line_fails_closed_without_fallback() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_system_tar_unparseable_tvf");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut verified_dirs = HashSet::new();
+        let mut inspection = SystemTarInspection {
+            preexisting_paths: HashSet::new(),
+            entry_sizes: HashMap::new(),
+            total_entries: 0,
+            included_entries: 0,
+            total_uncompressed_bytes: 0,
+        };
+
+        for bad_line in [
+            "?????????? 0 0 0 123 strange_entry.txt",
+            "drwxr-xr-x unparseable_short",
+            "-rw-r--r-- 0 0 0 123 NotAMonth 99 25:99 weird.txt",
+        ] {
+            let err = process_tvf_inspection_line(
+                bad_line,
+                &base,
+                false,
+                false,
+                None,
+                &mut verified_dirs,
+                &mut inspection,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("Security violation"),
+                "Expected fail-closed Security violation for '{}', got: {}",
+                bad_line,
+                err
+            );
+        }
+        assert_eq!(inspection.total_entries, 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }

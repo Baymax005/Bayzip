@@ -296,6 +296,9 @@ pub fn inspect_archive(path: &str, password: Option<&str>) -> Result<ArchiveInfo
     let lower = path.to_lowercase();
     let detected = detect_archive_type(p);
     let is_enc = is_archive_encrypted(p);
+    if is_rar_archive(p) && is_enc {
+        return Err(UNSUPPORTED_ENCRYPTED_RAR_MSG.to_string());
+    }
     let pwd_ref = password;
     let pwd_clean = pwd_ref.map(|s| s.trim()).filter(|s| !s.is_empty());
 
@@ -599,5 +602,105 @@ mod tests {
         assert!(!is_path_excluded("assets/textures/hud.png", Some(&excluded)));
         assert!(!is_path_excluded("", Some(&excluded)));
         assert!(!is_path_excluded(".", Some(&excluded)));
+    }
+
+    fn build_rar4_header_encrypted_fixture() -> Vec<u8> {
+        // RAR4 signature + MAIN_HEAD (0x73) with MHD_PASSWORD (0x0080)
+        let mut buf = b"Rar!\x1a\x07\x00".to_vec();
+        buf.extend_from_slice(&[0x00, 0x00]); // CRC
+        buf.push(0x73); // MAIN_HEAD
+        buf.extend_from_slice(&0x0080u16.to_le_bytes()); // MHD_PASSWORD
+        buf.extend_from_slice(&13u16.to_le_bytes()); // head_size = 13
+        buf.extend_from_slice(&[0u8; 6]);
+        buf
+    }
+
+    fn build_rar4_file_encrypted_fixture() -> Vec<u8> {
+        // RAR4 signature + plain MAIN_HEAD + FILE_HEAD (0x74) with LHD_PASSWORD (0x0004)
+        let mut buf = b"Rar!\x1a\x07\x00".to_vec();
+        buf.extend_from_slice(&[0x00, 0x00]);
+        buf.push(0x73);
+        buf.extend_from_slice(&0x0000u16.to_le_bytes());
+        buf.extend_from_slice(&7u16.to_le_bytes());
+        buf.extend_from_slice(&[0x00, 0x00]);
+        buf.push(0x74); // FILE_HEAD
+        buf.extend_from_slice(&0x0004u16.to_le_bytes()); // LHD_PASSWORD
+        buf.extend_from_slice(&7u16.to_le_bytes());
+        buf
+    }
+
+    fn build_rar5_header_encrypted_fixture() -> Vec<u8> {
+        let mut buf = b"Rar!\x1a\x07\x01\x00".to_vec();
+        buf.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // CRC32
+        buf.push(2); // header_size = 2
+        buf.push(4); // header_type = 4 (H_CRYPT)
+        buf.push(0); // flags = 0
+        buf
+    }
+
+    #[test]
+    fn test_encrypted_rar_rejected_immediately_across_inspect_preview_extract_test() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_encrypted_rar_rejection");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let fixtures = [
+            ("rar4_hdr.rar", build_rar4_header_encrypted_fixture()),
+            ("rar4_file.rar", build_rar4_file_encrypted_fixture()),
+            ("rar5_hdr.rar", build_rar5_header_encrypted_fixture()),
+        ];
+
+        for (name, bytes) in fixtures {
+            let rar_path = base.join(name);
+            std::fs::write(&rar_path, bytes).unwrap();
+            let rar_str = rar_path.to_string_lossy().to_string();
+
+            assert!(is_rar_archive(&rar_path), "expected RAR for {}", name);
+            assert!(is_archive_encrypted(&rar_path), "expected encrypted for {}", name);
+
+            let inspect_none = inspect_archive(&rar_str, None);
+            assert_eq!(inspect_none.unwrap_err(), UNSUPPORTED_ENCRYPTED_RAR_MSG);
+
+            let inspect_pwd = inspect_archive(&rar_str, Some("secret"));
+            assert_eq!(inspect_pwd.unwrap_err(), UNSUPPORTED_ENCRYPTED_RAR_MSG);
+
+            let preview_txt = preview_archive_entry_sync(&rar_str, "secret.txt", None);
+            assert_eq!(preview_txt.unwrap_err(), UNSUPPORTED_ENCRYPTED_RAR_MSG);
+
+            let preview_exe = preview_archive_entry_sync(&rar_str, "tool.exe", Some("secret"));
+            assert_eq!(preview_exe.unwrap_err(), UNSUPPORTED_ENCRYPTED_RAR_MSG);
+
+            let ext_dir = base.join(format!("out_{}", name));
+            let u_ext = crate::extractor::universal_extract(&rar_path, &ext_dir, None, None, None, None);
+            assert_eq!(u_ext.unwrap_err(), UNSUPPORTED_ENCRYPTED_RAR_MSG);
+            assert!(!ext_dir.exists());
+
+            let h_here = crate::extractor::headless_extract_here(&rar_str);
+            assert_eq!(h_here.unwrap_err(), UNSUPPORTED_ENCRYPTED_RAR_MSG);
+
+            let h_sub = crate::extractor::headless_extract_to_subfolder(&rar_str);
+            assert_eq!(h_sub.unwrap_err(), UNSUPPORTED_ENCRYPTED_RAR_MSG);
+
+            let e_sync = crate::extractor::extract_archive_inner(
+                None,
+                rar_str.clone(),
+                None,
+                Some("secret".to_string()),
+                None,
+                Some(true),
+                None,
+            );
+            assert_eq!(e_sync.unwrap_err(), UNSUPPORTED_ENCRYPTED_RAR_MSG);
+
+            let t_res = crate::tester::test_archive_inner(None, rar_str, None).unwrap();
+            assert!(!t_res.success);
+            assert!(!t_res.is_ok);
+            assert_eq!(t_res.error.as_deref(), Some(UNSUPPORTED_ENCRYPTED_RAR_MSG));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -23,9 +23,43 @@ pub fn compress_7z(
     total_original: u64,
     excluded: Option<&std::collections::HashSet<String>>,
 ) -> Result<(), String> {
+    compress_7z_inner(
+        Some(app),
+        files,
+        output_path,
+        algorithm,
+        slider_value,
+        password,
+        total_original,
+        excluded,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_7z_inner(
+    app: Option<&AppHandle>,
+    files: &[String],
+    output_path: &Path,
+    algorithm: &str,
+    slider_value: i32,
+    password: Option<&str>,
+    total_original: u64,
+    excluded: Option<&std::collections::HashSet<String>>,
+) -> Result<(), String> {
     if is_compression_cancelled() {
         return Err("Compression cancelled by user".to_string());
     }
+
+    let pwd_opt = match password {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("Password cannot be empty or whitespace.".to_string());
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -42,7 +76,6 @@ pub fn compress_7z(
         let mut sz = ArchiveWriter::new(buf_writer)
             .map_err(|e| format!("Failed to create 7z writer: {}", e))?;
 
-        let pwd_opt = password.map(|p| p.trim()).filter(|p| !p.is_empty());
         let mut methods: Vec<EncoderConfiguration> = Vec::new();
         if let Some(pwd) = pwd_opt {
             methods.push(sevenz_rust2::encoder_options::AesEncoderOptions::new(pwd.into()).into());
@@ -114,7 +147,7 @@ pub fn compress_7z(
                     sz: &mut ArchiveWriter<W>,
                     bytes_processed: &mut u64,
                     total_original: u64,
-                    app: &AppHandle,
+                    app: Option<&AppHandle>,
                     last_emit: &mut Instant,
                     depth: usize,
                     excluded: Option<&std::collections::HashSet<String>>,

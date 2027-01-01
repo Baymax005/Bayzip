@@ -6,8 +6,96 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+const INFINITE: u32 = 0xFFFF_FFFF;
+#[cfg(target_os = "windows")]
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+#[cfg(target_os = "windows")]
+const WAIT_ABANDONED: u32 = 0x0000_0080;
+#[cfg(target_os = "windows")]
+const REGISTRY_NAMED_MUTEX_NAME: &str = "Local\\Bayzip_RegistrySync_Mutex";
 
 static REGISTRY_SYNC_MUTEX: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        lpMutexAttributes: *const std::ffi::c_void,
+        bInitialOwner: i32,
+        lpName: *const u16,
+    ) -> *mut std::ffi::c_void;
+    fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
+    fn ReleaseMutex(hMutex: *mut std::ffi::c_void) -> i32;
+    fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+    fn GetLastError() -> u32;
+}
+
+#[cfg(target_os = "windows")]
+pub struct NamedMutexGuard {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for NamedMutexGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = ReleaseMutex(self.handle);
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn acquire_named_sync_mutex(name: &str) -> Result<NamedMutexGuard, String> {
+    if name.is_empty() || name.contains('\0') {
+        return Err("Invalid Windows mutex name".into());
+    }
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+    if handle.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "CreateMutexW('{}') failed with Win32 error {}",
+            name, err
+        ));
+    }
+
+    let wait_status = unsafe { WaitForSingleObject(handle, INFINITE) };
+    if wait_status == WAIT_OBJECT_0 || wait_status == WAIT_ABANDONED {
+        Ok(NamedMutexGuard { handle })
+    } else {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        Err(format!(
+            "WaitForSingleObject('{}') failed (status=0x{:08x}, err={})",
+            name, wait_status, err
+        ))
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct RegistrySyncGuard {
+    _named: NamedMutexGuard,
+    _local: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_registry_sync_lock() -> Result<RegistrySyncGuard, String> {
+    let local = REGISTRY_SYNC_MUTEX
+        .lock()
+        .map_err(|_| "Registry sync mutex poisoned".to_string())?;
+    let named = acquire_named_sync_mutex(REGISTRY_NAMED_MUTEX_NAME)?;
+    Ok(RegistrySyncGuard {
+        _named: named,
+        _local: local,
+    })
+}
 
 #[cfg(target_os = "windows")]
 #[repr(C)]
@@ -287,12 +375,209 @@ pub fn should_skip_startup_registration(
             .unwrap_or(false)
 }
 
+pub fn finalize_registration_pipeline(
+    app_dir: &std::path::Path,
+    stamp: &str,
+    register_appx: impl FnOnce() -> Result<(), String>,
+    notify_shell: impl FnOnce(),
+    run_ie4uinit: impl FnOnce(),
+) -> Result<String, String> {
+    let appx_result = register_appx();
+
+    // Always flush shell associations and icon cache regardless of Win11 sparse MSIX status.
+    notify_shell();
+    run_ie4uinit();
+
+    std::fs::write(app_dir.join("registration_stamp.txt"), stamp)
+        .map_err(|e| format!("Failed writing registration stamp: {}", e))?;
+
+    match appx_result {
+        Ok(()) => Ok("Context menu registered successfully!".into()),
+        Err(_warning) => Ok(
+            "Classic context menu registered (Windows 11 modern menu skipped: requires Developer Mode or signed sparse MSIX)."
+                .into(),
+        ),
+    }
+}
+
+pub fn build_register_reg_content(exe_path: &str, icon_path: &str) -> String {
+    let escaped_exe = exe_path.replace('\\', "\\\\").replace('"', "\\\"");
+    let icon_path_str = icon_path.replace('\\', "\\\\").replace('"', "\\\"");
+
+    let archive_exts = [
+        ".bay", ".bayg", ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".tbz2", ".bz2", ".txz",
+        ".xz", ".tzst", ".zst", ".iso", ".cab",
+    ];
+
+    let mut reg_content = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
+
+    // 1. File Association for .bay and .bayg (with clean DefaultIcon and ShellEx purging)
+    reg_content.push_str(&format!(
+        "[-HKEY_CURRENT_USER\\Software\\Classes\\.bay\\ShellEx]\r\n\
+        [-HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\ShellEx]\r\n\
+        [-HKEY_CURRENT_USER\\Software\\Classes\\.bayg\\ShellEx]\r\n\
+        [-HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\ShellEx]\r\n\
+        [-HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.bay\\OpenWithList]\r\n\
+        [-HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.bayg\\OpenWithList]\r\n\
+        [-HKEY_CURRENT_USER\\Software\\Classes\\.bay\\OpenWithProgids]\r\n\
+        [-HKEY_CURRENT_USER\\Software\\Classes\\.bayg\\OpenWithProgids]\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\.bay]\r\n\
+        @=\"Bayzip.Archive\"\r\n\
+        \"Content Type\"=\"application/x-bayzip\"\r\n\
+        \"PerceivedType\"=\"compressed\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\.bay\\DefaultIcon]\r\n\
+        @=\"\\\"{icon_path_str}\\\",0\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\.bay\\OpenWithProgids]\r\n\
+        \"Bayzip.Archive\"=\"\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive]\r\n\
+        @=\"Bayzip Archive\"\r\n\
+        \"FriendlyTypeName\"=\"Bayzip Archive\"\r\n\
+        \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\DefaultIcon]\r\n\
+        @=\"\\\"{icon_path_str}\\\",0\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\shell]\r\n\
+        @=\"open\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\shell\\open]\r\n\
+        @=\"Open in Bayzip\"\r\n\
+        \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+        \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\shell\\open\\command]\r\n\
+        @=\"\\\"{escaped_exe}\\\" --gui-extract -- \\\"%1\\\"\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\.bayg]\r\n\
+        @=\"Bayzip.GamerArchive\"\r\n\
+        \"Content Type\"=\"application/x-bayzip-gamer\"\r\n\
+        \"PerceivedType\"=\"compressed\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\.bayg\\DefaultIcon]\r\n\
+        @=\"\\\"{icon_path_str}\\\",0\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\.bayg\\OpenWithProgids]\r\n\
+        \"Bayzip.GamerArchive\"=\"\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive]\r\n\
+        @=\"Bayzip Gamer Mod Pack\"\r\n\
+        \"FriendlyTypeName\"=\"Bayzip Gamer Mod Pack\"\r\n\
+        \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\DefaultIcon]\r\n\
+        @=\"\\\"{icon_path_str}\\\",0\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\shell]\r\n\
+        @=\"open\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\shell\\open]\r\n\
+        @=\"Open in Bayzip\"\r\n\
+        \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+        \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\shell\\open\\command]\r\n\
+        @=\"\\\"{escaped_exe}\\\" --gui-extract -- \\\"%1\\\"\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.bay\\OpenWithProgids]\r\n\
+        \"Bayzip.Archive\"=hex(0):\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.bayg\\OpenWithProgids]\r\n\
+        \"Bayzip.GamerArchive\"=hex(0):\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Bayzip\\Capabilities]\r\n\
+        \"ApplicationDescription\"=\"Bayzip Archiver\"\r\n\
+        \"ApplicationName\"=\"Bayzip\"\r\n\r\n\
+        [-HKEY_CURRENT_USER\\Software\\Bayzip\\Capabilities\\FileAssociations]\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\Bayzip\\Capabilities\\FileAssociations]\r\n\
+        \".bay\"=\"Bayzip.Archive\"\r\n\
+        \".bayg\"=\"Bayzip.GamerArchive\"\r\n\r\n\
+        [HKEY_CURRENT_USER\\Software\\RegisteredApplications]\r\n\
+        \"Bayzip\"=\"Software\\\\Bayzip\\\\Capabilities\"\r\n\r\n"
+    ));
+
+    // 2. Register "Extract with Bayzip" for each archive format under SystemFileAssociations and Bayzip ProgIDs
+    let mut extract_targets = vec!["Bayzip.Archive".to_string(), "Bayzip.GamerArchive".to_string()];
+    for ext in &archive_exts {
+        extract_targets.push(format!("SystemFileAssociations\\{}", ext));
+    }
+
+    for target in extract_targets {
+        reg_content.push_str(&format!(
+            "[-HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract]\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract]\r\n\
+            \"MUIVerb\"=\"Extract with Bayzip\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"SubCommands\"=\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell]\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\01_extract_dialog]\r\n\
+            \"MUIVerb\"=\"Extract files...\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\01_extract_dialog\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --gui-extract -- \\\"%1\\\"\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\02_extract_sub]\r\n\
+            \"MUIVerb\"=\"Extract to subfolder\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\02_extract_sub\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --extract-to-folder -- \\\"%1\\\"\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\03_extract_here]\r\n\
+            \"MUIVerb\"=\"Extract Here\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\03_extract_here\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --extract-here -- \\\"%1\\\"\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\04_open]\r\n\
+            \"MUIVerb\"=\"Open in Bayzip\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\04_open\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --gui-extract -- \\\"%1\\\"\"\r\n\r\n"
+        ));
+    }
+
+    // 3. Register "Add to archive with Bayzip" for * (all files) and Directory (folders)
+    for target in &["*", "Directory"] {
+        reg_content.push_str(&format!(
+            "[-HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress]\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress]\r\n\
+            \"MUIVerb\"=\"Add to archive with Bayzip\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"SubCommands\"=\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell]\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\00_options]\r\n\
+            \"MUIVerb\"=\"Add to archive...\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\00_options\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --gui-compress -- \\\"%1\\\"\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\00b_bayg]\r\n\
+            \"MUIVerb\"=\"Add to .bayg (Gamer Preset)\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\00b_bayg\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --quick-compress .bayg -- \\\"%1\\\"\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\01_bay]\r\n\
+            \"MUIVerb\"=\"Add to .bay (Ultra-Fast)\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\01_bay\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --quick-compress .bay -- \\\"%1\\\"\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\02_zip]\r\n\
+            \"MUIVerb\"=\"Add to .zip (Standard)\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\02_zip\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --quick-compress .zip -- \\\"%1\\\"\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\03_7z]\r\n\
+            \"MUIVerb\"=\"Add to .7z (High Ratio)\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\03_7z\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --quick-compress .7z -- \\\"%1\\\"\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\04_tar]\r\n\
+            \"MUIVerb\"=\"Add to .tar (Universal)\"\r\n\
+            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
+            \"MultiSelectModel\"=\"Player\"\r\n\r\n\
+            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\04_tar\\command]\r\n\
+            @=\"\\\"{escaped_exe}\\\" --quick-compress .tar -- \\\"%1\\\"\"\r\n\r\n"
+        ));
+    }
+
+    reg_content
+}
+
 pub fn ensure_context_menu_registered_on_startup() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        let _guard = REGISTRY_SYNC_MUTEX
-            .lock()
-            .map_err(|_| "Registry sync mutex poisoned".to_string())?;
+        let _guard = acquire_registry_sync_lock()?;
         if let Ok(exe_path) = std::env::current_exe() {
             let exe_str = exe_path.to_string_lossy().to_string();
             let app_dir = resolve_app_data_dir()?;
@@ -334,9 +619,7 @@ pub fn ensure_context_menu_registered_on_startup() -> Result<String, String> {
 pub fn register_context_menu_sync() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        let _guard = REGISTRY_SYNC_MUTEX
-            .lock()
-            .map_err(|_| "Registry sync mutex poisoned".to_string())?;
+        let _guard = acquire_registry_sync_lock()?;
         register_context_menu_locked()
     }
     #[cfg(not(target_os = "windows"))]
@@ -350,7 +633,6 @@ fn register_context_menu_locked() -> Result<String, String> {
     let exe_path =
         std::env::current_exe().map_err(|e| format!("Could not determine executable path: {}", e))?;
     let exe_str = exe_path.to_string_lossy().to_string();
-    let escaped_exe = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
 
     let app_dir = resolve_app_data_dir()?;
     std::fs::create_dir_all(&app_dir)
@@ -359,7 +641,6 @@ fn register_context_menu_locked() -> Result<String, String> {
 
     let icon_file = app_dir.join("bayzip.ico");
     deploy_file_replacing_locked(&icon_file, include_bytes!("../icons/icon.ico"))?;
-    let icon_path_str = icon_file.to_string_lossy().replace('\\', "\\\\");
 
     // Deploy Modern Windows 11 sparse package files
     let manifest_file = app_dir.join("AppxManifest.xml");
@@ -412,158 +693,7 @@ fn register_context_menu_locked() -> Result<String, String> {
         }
     }
 
-    let archive_exts = [
-        ".bay", ".bayg", ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".tbz2", ".bz2", ".txz",
-        ".xz", ".tzst", ".zst", ".iso", ".cab",
-    ];
-
-    let mut reg_content = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
-
-    // 1. File Association for .bay and .bayg (with clean DefaultIcon and ShellEx purging)
-    reg_content.push_str(&format!(
-        "[-HKEY_CURRENT_USER\\Software\\Classes\\.bay\\ShellEx]\r\n\
-        [-HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\ShellEx]\r\n\
-        [-HKEY_CURRENT_USER\\Software\\Classes\\.bayg\\ShellEx]\r\n\
-        [-HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\ShellEx]\r\n\
-        [-HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.bay\\OpenWithList]\r\n\
-        [-HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.bayg\\OpenWithList]\r\n\
-        [-HKEY_CURRENT_USER\\Software\\Classes\\.bay\\OpenWithProgids]\r\n\
-        [-HKEY_CURRENT_USER\\Software\\Classes\\.bayg\\OpenWithProgids]\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\.bay]\r\n\
-        @=\"Bayzip.Archive\"\r\n\
-        \"Content Type\"=\"application/x-bayzip\"\r\n\
-        \"PerceivedType\"=\"compressed\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\.bay\\DefaultIcon]\r\n\
-        @=\"\\\"{icon_path_str}\\\",0\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\.bay\\OpenWithProgids]\r\n\
-        \"Bayzip.Archive\"=\"\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive]\r\n\
-        @=\"Bayzip Archive\"\r\n\
-        \"FriendlyTypeName\"=\"Bayzip Archive\"\r\n\
-        \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\DefaultIcon]\r\n\
-        @=\"\\\"{icon_path_str}\\\",0\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\shell]\r\n\
-        @=\"open\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\shell\\open]\r\n\
-        @=\"Open in Bayzip\"\r\n\
-        \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\shell\\open\\command]\r\n\
-        @=\"\\\"{escaped_exe}\\\" --gui-extract -- \\\"%1\\\"\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\.bayg]\r\n\
-        @=\"Bayzip.GamerArchive\"\r\n\
-        \"Content Type\"=\"application/x-bayzip-gamer\"\r\n\
-        \"PerceivedType\"=\"compressed\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\.bayg\\DefaultIcon]\r\n\
-        @=\"\\\"{icon_path_str}\\\",0\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\.bayg\\OpenWithProgids]\r\n\
-        \"Bayzip.GamerArchive\"=\"\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive]\r\n\
-        @=\"Bayzip Gamer Mod Pack\"\r\n\
-        \"FriendlyTypeName\"=\"Bayzip Gamer Mod Pack\"\r\n\
-        \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\DefaultIcon]\r\n\
-        @=\"\\\"{icon_path_str}\\\",0\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\shell]\r\n\
-        @=\"open\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\shell\\open]\r\n\
-        @=\"Open in Bayzip\"\r\n\
-        \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\shell\\open\\command]\r\n\
-        @=\"\\\"{escaped_exe}\\\" --gui-extract -- \\\"%1\\\"\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.bay\\OpenWithProgids]\r\n\
-        \"Bayzip.Archive\"=hex(0):\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.bayg\\OpenWithProgids]\r\n\
-        \"Bayzip.GamerArchive\"=hex(0):\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Bayzip\\Capabilities]\r\n\
-        \"ApplicationDescription\"=\"Bayzip Archiver\"\r\n\
-        \"ApplicationName\"=\"Bayzip\"\r\n\r\n\
-        [-HKEY_CURRENT_USER\\Software\\Bayzip\\Capabilities\\FileAssociations]\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\Bayzip\\Capabilities\\FileAssociations]\r\n\
-        \".bay\"=\"Bayzip.Archive\"\r\n\
-        \".bayg\"=\"Bayzip.GamerArchive\"\r\n\r\n\
-        [HKEY_CURRENT_USER\\Software\\RegisteredApplications]\r\n\
-        \"Bayzip\"=\"Software\\\\Bayzip\\\\Capabilities\"\r\n\r\n"
-    ));
-
-    // 2. Register "Extract with Bayzip" for each archive format under SystemFileAssociations and Bayzip ProgIDs
-    let mut extract_targets = vec!["Bayzip.Archive".to_string(), "Bayzip.GamerArchive".to_string()];
-    for ext in &archive_exts {
-        extract_targets.push(format!("SystemFileAssociations\\{}", ext));
-    }
-
-    for target in extract_targets {
-        reg_content.push_str(&format!(
-            "[-HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract]\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract]\r\n\
-            \"MUIVerb\"=\"Extract with Bayzip\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
-            \"SubCommands\"=\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell]\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\01_extract_dialog]\r\n\
-            \"MUIVerb\"=\"Extract files...\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\01_extract_dialog\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --gui-extract -- \\\"%1\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\02_extract_sub]\r\n\
-            \"MUIVerb\"=\"Extract to subfolder\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\02_extract_sub\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --extract-to-folder -- \\\"%1\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\03_extract_here]\r\n\
-            \"MUIVerb\"=\"Extract Here\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\03_extract_here\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --extract-here -- \\\"%1\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\04_open]\r\n\
-            \"MUIVerb\"=\"Open in Bayzip\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\04_open\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --gui-extract -- \\\"%1\\\"\"\r\n\r\n"
-        ));
-    }
-
-    // 3. Register "Add to archive with Bayzip" for * (all files) and Directory (folders)
-    for target in &["*", "Directory"] {
-        reg_content.push_str(&format!(
-            "[-HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress]\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress]\r\n\
-            \"MUIVerb\"=\"Add to archive with Bayzip\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\
-            \"SubCommands\"=\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell]\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\00_options]\r\n\
-            \"MUIVerb\"=\"Add to archive...\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\00_options\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --gui-compress -- \\\"%1\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\00b_bayg]\r\n\
-            \"MUIVerb\"=\"Add to .bayg (Gamer Preset)\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\00b_bayg\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --quick-compress .bayg -- \\\"%1\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\01_bay]\r\n\
-            \"MUIVerb\"=\"Add to .bay (Ultra-Fast)\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\01_bay\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --quick-compress .bay -- \\\"%1\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\02_zip]\r\n\
-            \"MUIVerb\"=\"Add to .zip (Standard)\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\02_zip\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --quick-compress .zip -- \\\"%1\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\03_7z]\r\n\
-            \"MUIVerb\"=\"Add to .7z (High Ratio)\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\03_7z\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --quick-compress .7z -- \\\"%1\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\04_tar]\r\n\
-            \"MUIVerb\"=\"Add to .tar (Universal)\"\r\n\
-            \"Icon\"=\"\\\"{escaped_exe}\\\"\"\r\n\r\n\
-            [HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\04_tar\\command]\r\n\
-            @=\"\\\"{escaped_exe}\\\" --quick-compress .tar -- \\\"%1\\\"\"\r\n\r\n"
-        ));
-    }
+    let reg_content = build_register_reg_content(&exe_str, &icon_file.to_string_lossy());
 
     // Write as UTF-16 LE with BOM (Required by Windows reg.exe) in private app directory
     let temp_reg = app_dir.join(format!("bayzip_reg_{}.reg", unique_suffix()));
@@ -592,71 +722,63 @@ fn register_context_menu_locked() -> Result<String, String> {
         ));
     }
 
-    // Register Windows 11 Modern Context Menu (Sparse Package Identity)
     let dll_ready = dest_dll
         .metadata()
         .map(|m| m.len() > 1024)
         .unwrap_or(false);
-    if is_windows_11() && dll_ready && manifest_file.exists() {
-        let mut ps_cmd = build_register_appx_command(&manifest_file, &app_dir);
-        let appx_out = ps_cmd
-            .output()
-            .map_err(|e| format!("Failed invoking Add-AppxPackage: {}", e))?;
-        if !appx_out.status.success() {
-            let stderr = String::from_utf8_lossy(&appx_out.stderr).trim().to_string();
-            return Err(format!(
-                "Modern Windows 11 shell registration failed ({}): {}",
-                appx_out.status,
-                if stderr.is_empty() { "unknown error" } else { &stderr }
-            ));
-        }
-    }
-
-    // Force Windows Shell and File Explorer to flush icon cache and reload associations once
-    notify_shell_associations_changed();
-
-    let mut refresh_cmd = Command::new(crate::inspector::get_system32_exe("ie4uinit.exe"));
-    refresh_cmd.arg("-show");
-    refresh_cmd.creation_flags(CREATE_NO_WINDOW);
-    let _ = refresh_cmd.output();
-
-    // Only persist registration_stamp.txt after all deployment and OS steps succeed.
     let stamp = format_registration_stamp(
         env!("CARGO_PKG_VERSION"),
         &exe_str,
         embedded_dll.len(),
     );
-    std::fs::write(app_dir.join("registration_stamp.txt"), stamp)
-        .map_err(|e| format!("Failed writing registration stamp: {}", e))?;
 
-    Ok("Context menu registered successfully!".into())
+    finalize_registration_pipeline(
+        &app_dir,
+        &stamp,
+        || {
+            // Register Windows 11 Modern Context Menu (Sparse Package Identity)
+            if is_windows_11() && dll_ready && manifest_file.exists() {
+                let mut ps_cmd = build_register_appx_command(&manifest_file, &app_dir);
+                let appx_out = ps_cmd
+                    .output()
+                    .map_err(|e| format!("Failed invoking Add-AppxPackage: {}", e))?;
+                if !appx_out.status.success() {
+                    let stderr = String::from_utf8_lossy(&appx_out.stderr).trim().to_string();
+                    return Err(format!(
+                        "Modern Windows 11 shell registration failed ({}): {}",
+                        appx_out.status,
+                        if stderr.is_empty() { "unknown error" } else { &stderr }
+                    ));
+                }
+            }
+            Ok(())
+        },
+        notify_shell_associations_changed,
+        || {
+            let mut refresh_cmd = Command::new(crate::inspector::get_system32_exe("ie4uinit.exe"));
+            refresh_cmd.arg("-show");
+            refresh_cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = refresh_cmd.output();
+        },
+    )
 }
 
 pub fn unregister_context_menu_sync() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
-        let _guard = REGISTRY_SYNC_MUTEX
-            .lock()
-            .map_err(|_| "Registry sync mutex poisoned".to_string())?;
+        let _guard = acquire_registry_sync_lock()?;
 
-        // 1. Unregister Windows 11 Modern Context Menu Sparse Package
-        let mut ps_cmd = Command::new(get_powershell_exe());
-        ps_cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-AppxPackage -Name 'Bayzip.ShellExtension' | Remove-AppxPackage -ErrorAction Stop",
-        ]);
-        ps_cmd.creation_flags(CREATE_NO_WINDOW);
-        let appx_out = ps_cmd
-            .output()
-            .map_err(|e| format!("Failed executing Remove-AppxPackage: {}", e))?;
-        if !appx_out.status.success() {
-            let stderr = String::from_utf8_lossy(&appx_out.stderr).trim().to_string();
-            return Err(format!(
-                "Failed removing Windows 11 shell package: {}",
-                if stderr.is_empty() { "unknown error" } else { &stderr }
-            ));
+        // 1. Unregister Windows 11 Modern Context Menu Sparse Package (best-effort, non-fatal)
+        if is_windows_11() {
+            let mut ps_cmd = Command::new(get_powershell_exe());
+            ps_cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-AppxPackage -Name 'Bayzip.ShellExtension' -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue",
+            ]);
+            ps_cmd.creation_flags(CREATE_NO_WINDOW);
+            let _ = ps_cmd.output();
         }
 
         // 2. Unregister Classic Registry Shell Integration
@@ -852,5 +974,201 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn test_finalize_registration_pipeline_decouples_appx_failure() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("test_finalize_pipeline_{}", unique_suffix()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let stamp = format_registration_stamp("3.0.5", "C:\\Apps\\Bayzip\\bayzip.exe", 65536);
+        let mut notify_calls = 0usize;
+        let mut ie4_calls = 0usize;
+
+        let msg = finalize_registration_pipeline(
+            &base,
+            &stamp,
+            || Err("Add-AppxPackage requires Developer Mode".to_string()),
+            || {
+                notify_calls += 1;
+            },
+            || {
+                ie4_calls += 1;
+            },
+        )
+        .expect("classic registration must succeed when appx fails");
+
+        let lower = msg.to_ascii_lowercase();
+        assert!(
+            !lower.contains("fail") && !lower.contains("error"),
+            "warning message must avoid fail/error substrings: {}",
+            msg
+        );
+        assert_eq!(notify_calls, 1);
+        assert_eq!(ie4_calls, 1);
+
+        let persisted = std::fs::read_to_string(base.join("registration_stamp.txt")).unwrap();
+        assert_eq!(persisted, stamp);
+        assert!(should_skip_startup_registration(
+            Some(&persisted),
+            &stamp,
+            true,
+            true,
+            true
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_finalize_registration_pipeline_success_path() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("test_finalize_ok_{}", unique_suffix()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let stamp = format_registration_stamp("3.0.5", "C:\\Apps\\Bayzip\\bayzip.exe", 65536);
+        let mut notify_calls = 0usize;
+        let mut ie4_calls = 0usize;
+
+        let msg = finalize_registration_pipeline(
+            &base,
+            &stamp,
+            || Ok(()),
+            || {
+                notify_calls += 1;
+            },
+            || {
+                ie4_calls += 1;
+            },
+        )
+        .unwrap();
+
+        assert_eq!(msg, "Context menu registered successfully!");
+        assert_eq!(notify_calls, 1);
+        assert_eq!(ie4_calls, 1);
+        assert_eq!(
+            std::fs::read_to_string(base.join("registration_stamp.txt")).unwrap(),
+            stamp
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_build_register_reg_content_includes_multiselect_player_everywhere() {
+        let reg = build_register_reg_content(
+            "C:\\Program Files\\Bayzip\\bayzip.exe",
+            "C:\\Users\\Alice\\AppData\\Local\\Bayzip\\bayzip.ico",
+        );
+
+        let mut expected_sections = vec![
+            "[HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.Archive\\shell\\open]".to_string(),
+            "[HKEY_CURRENT_USER\\Software\\Classes\\Bayzip.GamerArchive\\shell\\open]".to_string(),
+        ];
+
+        let mut extract_targets = vec![
+            "Bayzip.Archive".to_string(),
+            "Bayzip.GamerArchive".to_string(),
+        ];
+        for ext in [
+            ".bay", ".bayg", ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".tbz2", ".bz2",
+            ".txz", ".xz", ".tzst", ".zst", ".iso", ".cab",
+        ] {
+            extract_targets.push(format!("SystemFileAssociations\\{}", ext));
+        }
+
+        for target in &extract_targets {
+            expected_sections.push(format!(
+                "[HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract]"
+            ));
+            for sub in ["01_extract_dialog", "02_extract_sub", "03_extract_here", "04_open"] {
+                expected_sections.push(format!(
+                    "[HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipExtract\\shell\\{sub}]"
+                ));
+            }
+        }
+
+        for target in ["*", "Directory"] {
+            expected_sections.push(format!(
+                "[HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress]"
+            ));
+            for sub in ["00_options", "00b_bayg", "01_bay", "02_zip", "03_7z", "04_tar"] {
+                expected_sections.push(format!(
+                    "[HKEY_CURRENT_USER\\Software\\Classes\\{target}\\shell\\BayzipCompress\\shell\\{sub}]"
+                ));
+            }
+        }
+
+        let sections: Vec<&str> = reg.split("\r\n\r\n").collect();
+        for header in &expected_sections {
+            let block = sections
+                .iter()
+                .find(|s| s.starts_with(header.as_str()))
+                .unwrap_or_else(|| panic!("Missing section {}", header));
+            assert!(
+                block.contains("\"MultiSelectModel\"=\"Player\""),
+                "Section {} missing MultiSelectModel=Player:\n{}",
+                header,
+                block
+            );
+        }
+
+        assert_eq!(
+            reg.matches("\"MultiSelectModel\"=\"Player\"").count(),
+            expected_sections.len()
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_acquire_named_sync_mutex_sequential_and_abandoned() {
+        let name = format!("Local\\Bayzip_Test_Mutex_{}", unique_suffix());
+
+        // 1. Sequential acquire -> drop -> re-acquire
+        {
+            let g1 = acquire_named_sync_mutex(&name).expect("first acquire");
+            drop(g1);
+            let g2 = acquire_named_sync_mutex(&name).expect("second acquire after drop");
+            drop(g2);
+        }
+
+        // 2. Cross-thread contention & mutual exclusion
+        let shared = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let n = name.clone();
+            let s = shared.clone();
+            handles.push(std::thread::spawn(move || {
+                let _g = acquire_named_sync_mutex(&n).expect("threaded acquire");
+                let prev = s.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                assert_eq!(s.load(std::sync::atomic::Ordering::SeqCst), prev + 1);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(shared.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+        // 3. WAIT_ABANDONED recovery when an owning thread exits without releasing
+        let abandoned_name = format!("Local\\Bayzip_Test_Abandoned_{}", unique_suffix());
+        let name_for_thread = abandoned_name.clone();
+        std::thread::spawn(move || {
+            let guard = acquire_named_sync_mutex(&name_for_thread).expect("thread acquire");
+            std::mem::forget(guard);
+        })
+        .join()
+        .unwrap();
+
+        let recovered = acquire_named_sync_mutex(&abandoned_name)
+            .expect("WAIT_ABANDONED must still grant ownership");
+        drop(recovered);
     }
 }

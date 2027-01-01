@@ -20,7 +20,7 @@
 
 <p align="center">
   <a href="src-tauri/src/crypto.rs"><img src="https://img.shields.io/badge/security-AES--256--GCM%20AEAD-10B981?style=flat-square&logo=shield&logoColor=white" alt="AES-256-GCM AEAD Security" /></a>
-  <a href="TESTS.md"><img src="https://img.shields.io/badge/tests-125%2F125%20passing-success?style=flat-square&logo=checkmarx&logoColor=white" alt="125/125 Automated Tests Passing" /></a>
+  <a href="TESTS.md"><img src="https://img.shields.io/badge/tests-160%2F160%20passing-success?style=flat-square&logo=checkmarx&logoColor=white" alt="160/160 Automated Tests Passing" /></a>
   <a href="src-tauri/src/compressor/mod.rs"><img src="https://img.shields.io/badge/engine-Zstandard%20%7C%20zlib--rs%20%7C%20LZMA2-F59E0B?style=flat-square&logo=speedtest&logoColor=white" alt="Compression Engine" /></a>
   <a href="src-tauri/crates/bayzip_shell/src/lib.rs"><img src="https://img.shields.io/badge/shell-Windows%2011%20COM-6366F1?style=flat-square&logo=windows&logoColor=white" alt="Windows 11 COM Shell Extension" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/audit-60%2F60%20remediated-8B5CF6?style=flat-square&logo=target&logoColor=white" alt="60/60 Technical Audit Findings Remediated" /></a>
@@ -61,7 +61,7 @@ Bayzip **v3.0.0** introduces a ground-up **Multi-Core, Storage-Aware Extraction 
 - **Single-Pass Cancellable System `tar.exe` Inspection (`extractor/system_tar.rs`)**:
   - Replaced three sequential `tar.exe` pre-scans with a single cancellable streaming `tar.exe -tvf` pass and fail-closed `parse_bsdtar_tvf_line` parser (rejecting symlinks, hardlinks, FIFOs, sockets, and device nodes mid-stream) plus fast `DirectoryCache` staged finalization.
 - **Expanded Verification**:
-  - Automated workspace Rust test suite expanded through **v3.0.5** Phase 4 frontend races, IPC contracts & UI polish to **125 unit tests (`122` `bayzip_lib` + `3` `bayzip_shell`, `125/125 passing`)**, verified alongside `0` workspace Clippy warnings and `0` TypeScript errors.
+  - Automated workspace Rust test suite expanded through **P0 security & shell bug fixes** (`zip 9.10.1`, junction containment, `QuickCompressWindow`, single-instance IPC, encrypted `.rar` rejection, fail-closed encryption) to **160 automated tests (`145` `bayzip_lib` + `12` `p0_acceptance_tests` + `3` `bayzip_shell`, `160/160 passing`)**, verified alongside `0` workspace Clippy warnings, `npm run build`, and `0` TypeScript errors.
 
 ---
 
@@ -118,7 +118,7 @@ Bayzip **v3.0.0** introduces a ground-up **Multi-Core, Storage-Aware Extraction 
   - Clean separation: fast archive creation (drop files, format presets, multi-core slider, encryption) and fast extraction (open, inspect, extract).
 
 ### 🚀 Smart Pre-Compressed Media Bypass (High-Throughput Store Mode)
-- **Zero-CPU Dynamic Store Mode (`zip::CompressionMethod::Stored`) [ZIP & TAR]**:
+- **Zero-CPU Dynamic Store Mode (`zip::CompressionMethod::Stored`) [ZIP]**:
   - Automatically identifies pre-compressed video, audio, image, and archive formats (`.mp4`, `.mkv`, `.avi`, `.mov`, `.wmv`, `.mp3`, `.flac`, `.ogg`, `.opus`, `.aac`, `.jpg`, `.jpeg`, `.png`, `.webp`, `.avif`, `.gif`, `.zip`, `.7z`, `.rar`, `.gz`, `.bz2`, `.xz`, `.zst`, `.docx`, `.xlsx`, `.pptx`, `.apk`, `.vpk`, `.pak`, `.iso`).
   - Directly streams already-compressed files uncompressed in Store mode, completely bypassing CPU compression loops.
   - Saturates PCIe Gen4/Gen5 NVMe read/write speeds (1,000–3,000+ MB/s), archiving media directories and downloads in seconds instead of minutes.
@@ -193,8 +193,8 @@ flowchart TD
     - *"Extract to Subfolder"*
     - *"Open in Bayzip"*
   - Context-sensitive visibility (`ECS_HIDDEN`): extraction verbs hide automatically on folders and non-archive files.
-  - Multi-selection & batch support: processes multiple selected files/folders and queues sequential multi-archive mini-extractions cleanly.
-  - Cached startup registration (`registration_stamp.txt`) skips redundant registry writes on launch and bypasses background sync in mini-extract invocations.
+  - Multi-selection & batch support: `"MultiSelectModel"="Player"` + `tauri-plugin-single-instance` queue multiple selected files/folders into a single running instance without racing processes or `.baypart` temp collisions, and right-click quick-compress launches a dedicated `QuickCompressWindow` progress HUD with collision-checked output and error reporting.
+  - Cached startup registration (`registration_stamp.txt`) skips redundant registry writes on launch and bypasses background sync in mini-extract invocations; Win11 sparse-package failures on non-Developer-Mode systems gracefully fall back to classic shell registration without endless re-syncing.
 - **Sparse Package Identity (`AppxManifest.xml`)**:
   - Deploys a Windows Sparse Package on Windows 11 (`Build >= 22000`) for seamless modern shell integration.
 - **Classic Windows 10 Fallback**:
@@ -217,7 +217,7 @@ flowchart TD
 | **XZ / TarXz** | `.xz`, `.tar.xz` | — | ✅ | ✅ | Single-Pass Cancellable `tar.exe` Streaming Engine (LZMA2 / Tar) |
 | **ISO Image** | `.iso` | — | ✅ | ✅ | Single-Pass Cancellable `tar.exe` Streaming Engine (ISO 9660) |
 | **Cabinet** | `.cab` | — | ✅ | ✅ | Single-Pass Cancellable `tar.exe` Streaming Engine (Microsoft Cabinet) |
-| **RAR** | `.rar` | — | ✅ | ✅ | Single-Pass Cancellable `tar.exe` / libarchive with Link/Device Guard |
+| **RAR** | `.rar` | — | ✅ | ✅ | Single-Pass Cancellable `tar.exe` / libarchive with Link/Device Guard (encrypted `.rar` detected and explicitly reported as unsupported) |
 
 ---
 
@@ -243,6 +243,7 @@ npm run tauri dev
 
 ### Production Build (.exe / NSIS Installer)
 ```bash
+cargo build --release --manifest-path src-tauri/Cargo.toml --package bayzip_shell
 npm run tauri build
 ```
 The compiled installer will be located in `src-tauri/target/release/bundle/nsis/`.
@@ -250,8 +251,8 @@ The compiled installer will be located in `src-tauri/target/release/bundle/nsis/
 <a id="automated-tests"></a>
 ### Run Test Suite
 ```bash
-# Backend unit tests (crypto, path sanitization, priority guards, specs)
-cargo test --manifest-path src-tauri/Cargo.toml
+# Backend workspace tests (unit + P0 integration tests)
+cargo test --manifest-path src-tauri/Cargo.toml --workspace
 
 # Frontend TypeScript typecheck
 npx tsc --noEmit

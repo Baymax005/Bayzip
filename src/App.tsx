@@ -4,6 +4,7 @@ import {
   getArchiveStemName,
   getParentDirectory,
   isArchiveFile,
+  isUnsupportedEncryptedRarError,
   joinExtractSubfolder,
   resolveStagedDiskPath,
   togglePathExclusion,
@@ -525,8 +526,12 @@ export default function App() {
     } catch (err: unknown) {
       if (reqId !== previewReqIdRef.current) return;
       const errStr = typeof err === "string" ? err : String(err);
+      if (isUnsupportedEncryptedRarError(errStr)) {
+        setPreviewError(errStr);
+        return;
+      }
       const lower = errStr.toLowerCase();
-      if (lower.includes("password") || lower.includes("decrypt")) {
+      if (lower.includes("password") || lower.includes("encrypt") || lower.includes("decrypt")) {
         setIsPreviewOpen(false);
         setPendingPreviewEntry(entryName);
         setPasswordPromptIntent("preview");
@@ -762,6 +767,17 @@ export default function App() {
       if (reqId !== archiveReqIdRef.current) return;
       console.error("Failed to inspect archive info:", err);
       const errStr = String(err);
+      if (isUnsupportedEncryptedRarError(errStr)) {
+        setSelectedArchive(null);
+        setArchiveInfo(null);
+        setIsPasswordPromptOpen(false);
+        setExtractError(null);
+        setGlobalError({
+          title: "Unsupported Encrypted RAR",
+          message: errStr,
+        });
+        return;
+      }
       const errLower = errStr.toLowerCase();
       const isEnc = errLower.includes("password") || errLower.includes("encrypt") || errLower.includes("decrypt");
       if (suppliedPwd) {
@@ -785,6 +801,10 @@ export default function App() {
     }
   };
 
+  const selectArchiveRef = useRef(selectArchive);
+  selectArchiveRef.current = selectArchive;
+  const didConsumeStartupRef = useRef(false);
+
   // Global Listeners & Drag Drop
   useEffect(() => {
     let isMounted = true;
@@ -795,6 +815,36 @@ export default function App() {
     let unlistenBypass: (() => void) | undefined;
     let unlistenCancelled: (() => void) | undefined;
     let unlistenHudClosed: (() => void) | undefined;
+    let unlistenSingleInstance: (() => void) | undefined;
+
+    const applyMainStartupCommand = (cmd?: StartupCommand | null) => {
+      if (!isMounted || !cmd) return;
+      if (
+        cmd.action === "extract-here" ||
+        cmd.action === "extract-to-folder" ||
+        cmd.action === "mini-extract" ||
+        cmd.action === "quick-compress"
+      ) {
+        return;
+      }
+      if (!cmd.paths || cmd.paths.length === 0) return;
+
+      if (cmd.action === "compress") {
+        setSelectedArchive(null);
+        setArchiveInfo(null);
+        setSelectedFiles((prev) => [...new Set([...prev, ...cmd.paths])]);
+        setIsCompressModalOpen(true);
+      } else {
+        const archivePaths = cmd.paths.filter(isArchiveFile);
+        if (archivePaths.length > 0) {
+          selectArchiveRef.current(archivePaths[0]);
+        } else {
+          setSelectedArchive(null);
+          setArchiveInfo(null);
+          setSelectedFiles((prev) => [...new Set([...prev, ...cmd.paths])]);
+        }
+      }
+    };
 
     invoke<SystemSpecs>("get_system_specs")
       .then((res) => {
@@ -808,33 +858,34 @@ export default function App() {
       })
       .catch(() => {});
 
-    invoke<StartupCommand>("get_cli_args")
-      .then((cmd) => {
-        if (!isMounted || !cmd) return;
-        if (
-          cmd.action === "extract-here" ||
-          cmd.action === "extract-to-folder" ||
-          cmd.action === "mini-extract"
-        ) {
-          return;
-        }
-        if (cmd.paths && cmd.paths.length > 0) {
-          if (cmd.action === "compress") {
-            setSelectedArchive(null);
-            setArchiveInfo(null);
-            setSelectedFiles((prev) => [...new Set([...prev, ...cmd.paths])]);
-            setIsCompressModalOpen(true);
-          } else {
-            const archivePaths = cmd.paths.filter(isArchiveFile);
-            if (archivePaths.length > 0) {
-              selectArchive(archivePaths[0]);
-            } else {
-              setSelectedFiles((prev) => [...new Set([...prev, ...cmd.paths])]);
-            }
+    const initSingleInstanceAndCli = async () => {
+      const uSingle = await listen<StartupCommand>("single_instance_command", (event) => {
+        applyMainStartupCommand(event.payload);
+      });
+      if (!isMounted) {
+        uSingle();
+        return;
+      }
+      unlistenSingleInstance = uSingle;
+
+      if (didConsumeStartupRef.current) return;
+      didConsumeStartupRef.current = true;
+
+      try {
+        const pending = await invoke<StartupCommand[]>("consume_pending_commands", {
+          windowLabel: "main",
+        });
+        if (!isMounted) return;
+        if (Array.isArray(pending)) {
+          for (const cmd of pending) {
+            applyMainStartupCommand(cmd);
           }
         }
-      })
-      .catch(() => {});
+      } catch {
+        // Ignore startup pending command read failure
+      }
+    };
+    initSingleInstanceAndCli();
 
     getCurrentWebview()
       .onDragDropEvent((event) => {
@@ -936,6 +987,7 @@ export default function App() {
       if (unlistenBypass) unlistenBypass();
       if (unlistenCancelled) unlistenCancelled();
       if (unlistenHudClosed) unlistenHudClosed();
+      if (unlistenSingleInstance) unlistenSingleInstance();
     };
   }, []);
 
@@ -1086,6 +1138,13 @@ export default function App() {
       if (!res.success && isCancelledError(res.error)) {
         setTestStatus("idle");
         setTestMessage(null);
+      } else if (!res.success && isUnsupportedEncryptedRarError(res.error)) {
+        setTestStatus("error");
+        setTestMessage(res.error || "Unsupported Encrypted RAR");
+        setGlobalError({
+          title: "Unsupported Encrypted RAR",
+          message: res.error || "Unsupported encrypted RAR archive.",
+        });
       } else if (!res.success && res.error && (res.error.toLowerCase().includes("password") || res.error.toLowerCase().includes("encrypt") || res.error.toLowerCase().includes("decrypt"))) {
         setTestStatus("error");
         setTestMessage("Password required for encrypted archive");
@@ -1111,6 +1170,13 @@ export default function App() {
       if (isCancelledError(errStr)) {
         setTestStatus("idle");
         setTestMessage(null);
+      } else if (isUnsupportedEncryptedRarError(errStr)) {
+        setTestStatus("error");
+        setTestMessage(errStr);
+        setGlobalError({
+          title: "Unsupported Encrypted RAR",
+          message: errStr,
+        });
       } else if (errStr.toLowerCase().includes("password") || errStr.toLowerCase().includes("encrypt") || errStr.toLowerCase().includes("decrypt")) {
         setTestStatus("error");
         setTestMessage("Password required for encrypted archive");
@@ -1347,9 +1413,16 @@ export default function App() {
       if (!res.success) {
         if (isCancelledError(res.error)) {
           // User cancelled intentionally; suppress error modal
+        } else if (isUnsupportedEncryptedRarError(res.error)) {
+          setGlobalError({
+            title: "Unsupported Encrypted RAR",
+            message: res.error || "Unsupported encrypted RAR archive.",
+          });
         } else if (
           res.error &&
-          (res.error.toLowerCase().includes("password") || res.error.toLowerCase().includes("decrypt"))
+          (res.error.toLowerCase().includes("password") ||
+            res.error.toLowerCase().includes("encrypt") ||
+            res.error.toLowerCase().includes("decrypt"))
         ) {
           setExtractPassword("");
           setShowExtractPassword(false);
@@ -1374,7 +1447,17 @@ export default function App() {
       const errStr = String(err);
       if (isCancelledError(errStr)) {
         // User cancelled intentionally; suppress error modal
-      } else if (errStr.toLowerCase().includes("password") || errStr.toLowerCase().includes("decrypt")) {
+      } else if (isUnsupportedEncryptedRarError(errStr)) {
+        setExtractError(errStr);
+        setGlobalError({
+          title: "Unsupported Encrypted RAR",
+          message: errStr,
+        });
+      } else if (
+        errStr.toLowerCase().includes("password") ||
+        errStr.toLowerCase().includes("encrypt") ||
+        errStr.toLowerCase().includes("decrypt")
+      ) {
         setExtractPassword("");
         setShowExtractPassword(false);
         setExtractError(errStr);

@@ -1,14 +1,15 @@
+use std::fs::OpenOptions;
 use std::io::{Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(test)))]
 use std::process::Command;
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(test)))]
 use std::os::windows::process::CommandExt;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(test)))]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 use std::cell::RefCell;
@@ -113,7 +114,7 @@ pub struct ProgressReader<'a, R: Read> {
     inner: R,
     bytes_processed: &'a mut u64,
     total_original: u64,
-    app: &'a AppHandle,
+    app: Option<&'a AppHandle>,
     last_emit: &'a mut Instant,
     current_file: &'a str,
     slice_size: usize,
@@ -124,7 +125,7 @@ impl<'a, R: Read> ProgressReader<'a, R> {
         inner: R,
         bytes_processed: &'a mut u64,
         total_original: u64,
-        app: &'a AppHandle,
+        app: Option<&'a AppHandle>,
         last_emit: &'a mut Instant,
         current_file: &'a str,
         slice_size: usize,
@@ -153,22 +154,24 @@ impl<'a, R: Read> Read for ProgressReader<'a, R> {
         let n = self.inner.read(&mut buf[..to_read])?;
         if n > 0 {
             *self.bytes_processed += n as u64;
-            if self.last_emit.elapsed().as_millis() >= 50 {
-                *self.last_emit = Instant::now();
-                let pct = if self.total_original > 0 {
-                    ((*self.bytes_processed as f64 / self.total_original as f64) * 100.0).min(99.0)
-                } else {
-                    50.0
-                };
-                let _ = self.app.emit(
-                    "compress_progress",
-                    CompressProgress {
-                        percent: pct,
-                        current_file: self.current_file.to_string(),
-                        bytes_processed: *self.bytes_processed,
-                        total_bytes: self.total_original,
-                    },
-                );
+            if let Some(app_handle) = self.app {
+                if self.last_emit.elapsed().as_millis() >= 50 {
+                    *self.last_emit = Instant::now();
+                    let pct = if self.total_original > 0 {
+                        ((*self.bytes_processed as f64 / self.total_original as f64) * 100.0).min(99.0)
+                    } else {
+                        50.0
+                    };
+                    let _ = app_handle.emit(
+                        "compress_progress",
+                        CompressProgress {
+                            percent: pct,
+                            current_file: self.current_file.to_string(),
+                            bytes_processed: *self.bytes_processed,
+                            total_bytes: self.total_original,
+                        },
+                    );
+                }
             }
         }
         Ok(n)
@@ -296,26 +299,67 @@ pub fn is_gamer_preset(format: &str) -> bool {
     matches!(clean.as_str(), "bayg" | "gamer")
 }
 
+pub fn resolve_effective_encryption<'a>(
+    format: &str,
+    password: Option<&'a str>,
+    encryption: Option<&str>,
+) -> Result<Option<&'a str>, String> {
+    let (fmt_clean, _) = normalize_compress_format(format)?;
+    let enc_norm = encryption
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    match enc_norm.as_deref() {
+        Some("none") => Ok(None),
+        Some("aes256") | Some("aes-256") => {
+            if fmt_clean == "tar" {
+                return Err(
+                    "Encryption is not supported for .tar archives. Please select .bay, .bayg, .zip, or .7z for AES-256 encryption."
+                        .to_string(),
+                );
+            }
+            match password.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pwd) => Ok(Some(pwd)),
+                None => Err("Password is required when AES-256 encryption is enabled.".to_string()),
+            }
+        }
+        Some("aes-128") => {
+            if fmt_clean != "zip" {
+                return Err(
+                    "AES-128 encryption is only supported for .zip archives.".to_string(),
+                );
+            }
+            match password.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pwd) => Ok(Some(pwd)),
+                None => Err("Password is required when AES-128 encryption is enabled.".to_string()),
+            }
+        }
+        Some(unknown) => Err(format!("Unsupported encryption mode: '{}'", unknown)),
+        None => match password {
+            None => Ok(None),
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Err("Password cannot be empty or whitespace.".to_string())
+                } else if fmt_clean == "tar" {
+                    Err(
+                        "Encryption is not supported for .tar archives. Please select .bay, .bayg, .zip, or .7z for AES-256 encryption."
+                            .to_string(),
+                    )
+                } else {
+                    Ok(Some(trimmed))
+                }
+            }
+        },
+    }
+}
+
 pub fn validate_encryption_support(
     format: &str,
     password: Option<&str>,
     encryption: Option<&str>,
 ) -> Result<(), String> {
-    let fmt_clean = format.trim_start_matches('.').to_lowercase();
-    let wants_encryption = password.map(|s| !s.trim().is_empty()).unwrap_or(false)
-        || encryption
-            .map(|e| {
-                let t = e.trim();
-                !t.is_empty() && !t.eq_ignore_ascii_case("none")
-            })
-            .unwrap_or(false);
-    if fmt_clean == "tar" && wants_encryption {
-        return Err(
-            "Encryption is not supported for .tar archives. Please select .bay, .bayg, .zip, or .7z for AES-256 encryption."
-                .to_string(),
-        );
-    }
-    Ok(())
+    resolve_effective_encryption(format, password, encryption).map(|_| ())
 }
 
 pub fn should_remove_output_after_cancel(
@@ -326,63 +370,320 @@ pub fn should_remove_output_after_cancel(
     compress_succeeded && !output_existed_before && is_cancelled
 }
 
-pub fn headless_quick_compress(format: &str, target_path_str: &str) -> Result<(), String> {
-    headless_quick_compress_targets(format, &[target_path_str])
+pub(crate) fn normalize_quick_target_path(raw: &str) -> String {
+    let trimmed = raw.trim_matches('"');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{}\\", trimmed)
+    } else {
+        trimmed.to_string()
+    }
 }
 
-pub fn headless_quick_compress_targets(format: &str, targets: &[&str]) -> Result<(), String> {
-    let _task_guard = CompressionTaskGuard::new();
-    let _priority_guard = ScopedPriorityGuard::new();
+pub(crate) fn strip_windows_verbatim_prefix(p: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{}", rest));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
 
-    let valid_paths: Vec<&Path> = targets
-        .iter()
-        .map(|s| Path::new(s.trim_matches('\"')))
-        .filter(|p| p.exists())
-        .collect();
+pub(crate) fn resolve_quick_target_path(raw: &str) -> Option<PathBuf> {
+    let norm = normalize_quick_target_path(raw);
+    if norm.is_empty() {
+        return None;
+    }
+    let p = Path::new(&norm);
+    if !p.exists() {
+        return None;
+    }
+    let resolved = std::fs::canonicalize(p)
+        .map(strip_windows_verbatim_prefix)
+        .unwrap_or_else(|_| p.to_path_buf());
+    Some(resolved)
+}
 
-    if valid_paths.is_empty() {
-        return Err("No valid target paths exist to compress".into());
+pub(crate) fn is_drive_root(p: &Path) -> bool {
+    p.parent().is_none() && p.file_name().is_none()
+}
+
+pub(crate) fn drive_root_stem(p: &Path) -> String {
+    for comp in p.components() {
+        if let std::path::Component::Prefix(prefix) = comp {
+            match prefix.kind() {
+                std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+                    return format!("Drive_{}", (d as char).to_ascii_uppercase());
+                }
+                _ => {}
+            }
+        }
+    }
+    "Archive".to_string()
+}
+
+pub(crate) fn compute_quick_compress_output_base(valid_paths: &[&Path]) -> (PathBuf, String) {
+    let first = valid_paths[0];
+    if is_drive_root(first) {
+        return (first.to_path_buf(), drive_root_stem(first));
     }
 
-    let parent = valid_paths[0].parent().unwrap_or_else(|| Path::new("."));
+    let output_dir = first
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
     let stem = if valid_paths.len() == 1 {
-        archive_stem_name(valid_paths[0])
+        archive_stem_name(first)
     } else {
-        parent
+        output_dir
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .unwrap_or_else(|| {
-                valid_paths[0]
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Archive")
+                if is_drive_root(&output_dir) {
+                    drive_root_stem(&output_dir)
+                } else {
+                    first
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Archive")
+                        .to_string()
+                }
             })
-            .to_string()
     };
 
-    let (fmt_clean, ext) = normalize_compress_format(format)?;
-    let output_path = parent.join(format!("{}{}", stem, ext));
+    (output_dir, stem)
+}
 
-    match fmt_clean {
-        "zip" => headless_quick_compress_zip_items(&valid_paths, &output_path)?,
-        "7z" => headless_quick_compress_7z_items(&valid_paths, &output_path)?,
-        "tar" => headless_quick_compress_tar_items(&valid_paths, &output_path)?,
-        "bayg" => headless_quick_compress_bay_items(&valid_paths, &output_path, true)?,
-        _ => headless_quick_compress_bay_items(&valid_paths, &output_path, false)?,
+pub fn reserve_unique_archive_path(
+    output_dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    let norm_ext = if ext.starts_with('.') {
+        ext.to_string()
+    } else {
+        format!(".{}", ext)
+    };
+    let clean_stem = if stem.trim().is_empty() { "Archive" } else { stem };
+    let first_candidate = output_dir.join(format!("{}{}", clean_stem, norm_ext));
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&first_candidate)
+    {
+        Ok(file) => {
+            drop(file);
+            return Ok(first_candidate);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "Failed to reserve output archive path '{}': {}",
+                first_candidate.display(),
+                e
+            ));
+        }
     }
 
-    #[cfg(target_os = "windows")]
+    let mut counter = 1usize;
+    loop {
+        let candidate = output_dir.join(format!("{} ({}){}", clean_stem, counter, norm_ext));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                drop(file);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                counter = counter.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "Exhausted unique archive names in '{}'",
+                        output_dir.display()
+                    )
+                })?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to reserve output archive path '{}': {}",
+                    candidate.display(),
+                    e
+                ));
+            }
+        }
+    }
+}
+
+pub fn quick_compress_targets_sync(
+    app: Option<&AppHandle>,
+    format: &str,
+    targets: &[&str],
+) -> Result<CompressResponse, String> {
+    let _task_guard = CompressionTaskGuard::new();
+    reset_compression_cancel_flag();
+    let _priority_guard = ScopedPriorityGuard::new();
+
+    let (fmt_clean, ext) = normalize_compress_format(format)?;
+    let valid_path_bufs: Vec<PathBuf> = targets
+        .iter()
+        .copied()
+        .filter_map(resolve_quick_target_path)
+        .collect();
+    let valid_path_strings: Vec<String> = valid_path_bufs
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+
+    if valid_path_strings.is_empty() {
+        return Err("No valid target paths exist to compress".into());
+    }
+
+    let valid_path_refs: Vec<&Path> = valid_path_bufs.iter().map(PathBuf::as_path).collect();
+    let (output_dir, stem) = compute_quick_compress_output_base(&valid_path_refs);
+    let output_path = reserve_unique_archive_path(&output_dir, &stem, ext)?;
+
+    let start_time = Instant::now();
+    let mut total_original: u64 = 0;
+    for p in &valid_path_refs {
+        let (parent, _) = archive_base_and_rel(p);
+        let (s, _) = compute_path_size_filtered(p, parent, None);
+        total_original = total_original.saturating_add(s);
+    }
+
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("compress_progress", CompressProgress {
+            percent: 0.0,
+            current_file: "Preparing files...".into(),
+            bytes_processed: 0,
+            total_bytes: total_original,
+        });
+    }
+
+    let compress_res = match fmt_clean {
+        "zip" => compress_zip_inner(
+            app,
+            &valid_path_strings,
+            &output_path,
+            "Deflate",
+            50,
+            None,
+            None,
+            total_original,
+            true,
+            None,
+        ),
+        "7z" => compress_7z_inner(
+            app,
+            &valid_path_strings,
+            &output_path,
+            "LZMA2",
+            50,
+            None,
+            total_original,
+            None,
+        ),
+        "tar" => compress_tar_inner(
+            app,
+            &valid_path_strings,
+            &output_path,
+            total_original,
+            None,
+        ),
+        "bayg" => compress_bay_inner(
+            app,
+            &valid_path_strings,
+            &output_path,
+            "gamer",
+            50,
+            None,
+            total_original,
+            None,
+        ),
+        _ => compress_bay_inner(
+            app,
+            &valid_path_strings,
+            &output_path,
+            "Zstandard",
+            50,
+            None,
+            total_original,
+            None,
+        ),
+    };
+
+    if let Err(e) = compress_res {
+        if output_path.exists() {
+            let _ = std::fs::remove_file(&output_path);
+        }
+        if is_compression_cancelled() {
+            return Err("Compression cancelled by user".to_string());
+        }
+        return Err(e);
+    }
+
+    if is_compression_cancelled() {
+        if output_path.exists() {
+            let _ = std::fs::remove_file(&output_path);
+        }
+        return Err("Compression cancelled by user".to_string());
+    }
+
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("compress_progress", CompressProgress {
+            percent: 100.0,
+            current_file: "Completed".into(),
+            bytes_processed: total_original,
+            total_bytes: total_original,
+        });
+    }
+
+    #[cfg(all(target_os = "windows", not(test)))]
     {
         let mut refresh_cmd = Command::new(crate::inspector::get_system32_exe("ie4uinit.exe"));
         refresh_cmd.arg("-show");
         refresh_cmd.creation_flags(CREATE_NO_WINDOW);
         let _ = refresh_cmd.output();
     }
-    Ok(())
+
+    let compressed_size = std::fs::metadata(&output_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    Ok(CompressResponse {
+        success: true,
+        output_path: output_path.to_string_lossy().to_string(),
+        original_size: total_original,
+        compressed_size,
+        elapsed_ms: start_time.elapsed().as_millis() as u64,
+        error: None,
+    })
+}
+
+pub fn headless_quick_compress(format: &str, target_path_str: &str) -> Result<(), String> {
+    headless_quick_compress_targets(format, &[target_path_str])
+}
+
+pub fn headless_quick_compress_targets(format: &str, targets: &[&str]) -> Result<(), String> {
+    quick_compress_targets_sync(None, format, targets).map(|_| ())
 }
 
 pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<CompressResponse, String> {
+    compress_files_inner(Some(&app), payload)
+}
+
+pub fn compress_files_inner(app: Option<&AppHandle>, payload: CompressPayload) -> Result<CompressResponse, String> {
     let _task_guard = CompressionTaskGuard::new();
     reset_compression_cancel_flag();
     let _priority_guard = ScopedPriorityGuard::new();
@@ -394,7 +695,7 @@ pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<C
     let (fmt_clean, ext) = normalize_compress_format(&payload.format)?;
     let pwd_ref = payload.password.as_deref();
     let enc_ref = payload.encryption.as_deref();
-    validate_encryption_support(fmt_clean, pwd_ref, enc_ref)?;
+    let effective_pwd = resolve_effective_encryption(fmt_clean, pwd_ref, enc_ref)?;
 
     let start_time = Instant::now();
     let first_path = Path::new(&payload.files[0]);
@@ -455,56 +756,67 @@ pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<C
     }
 
     // Initial 0% progress event
-    let _ = app.emit("compress_progress", CompressProgress {
-        percent: 0.0,
-        current_file: "Preparing files...".into(),
-        bytes_processed: 0,
-        total_bytes: total_original,
-    });
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("compress_progress", CompressProgress {
+            percent: 0.0,
+            current_file: "Preparing files...".into(),
+            bytes_processed: 0,
+            total_bytes: total_original,
+        });
+    }
 
     let smart_bypass = payload.smart_bypass.unwrap_or_else(utils::is_smart_bypass_enabled);
     let output_existed_before = output_path.exists();
     let compress_res = match fmt_clean {
         "zip" => {
-            compress_zip(
+            compress_zip_inner(
+                app,
                 &payload.files,
                 &output_path,
                 &payload.algorithm,
                 payload.slider_value,
-                pwd_ref,
+                effective_pwd,
                 enc_ref,
-                &app,
                 total_original,
                 smart_bypass,
                 excluded_ref,
             )
         },
         "tar" => {
-            compress_tar(&payload.files, &output_path, &app, total_original, excluded_ref)
+            compress_tar_inner(app, &payload.files, &output_path, total_original, excluded_ref)
         },
         "7z" => {
-            compress_7z(&payload.files, &output_path, &payload.algorithm, payload.slider_value, pwd_ref, &app, total_original, excluded_ref)
+            compress_7z_inner(
+                app,
+                &payload.files,
+                &output_path,
+                &payload.algorithm,
+                payload.slider_value,
+                effective_pwd,
+                total_original,
+                excluded_ref,
+            )
         },
         "bayg" => {
-            compress_bay(
+            compress_bay_inner(
+                app,
                 &payload.files,
                 &output_path,
                 "gamer",
                 payload.slider_value,
-                pwd_ref,
-                &app,
+                effective_pwd,
                 total_original,
                 excluded_ref,
             )
         },
         _ => {
-            compress_bay(
+            compress_bay_inner(
+                app,
                 &payload.files,
                 &output_path,
                 &payload.algorithm,
                 payload.slider_value,
-                pwd_ref,
-                &app,
+                effective_pwd,
                 total_original,
                 excluded_ref,
             )
@@ -526,12 +838,14 @@ pub fn compress_files_sync(app: AppHandle, payload: CompressPayload) -> Result<C
     }
 
     // Final 100% progress event
-    let _ = app.emit("compress_progress", CompressProgress {
-        percent: 100.0,
-        current_file: "Completed".into(),
-        bytes_processed: total_original,
-        total_bytes: total_original,
-    });
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("compress_progress", CompressProgress {
+            percent: 100.0,
+            current_file: "Completed".into(),
+            bytes_processed: total_original,
+            total_bytes: total_original,
+        });
+    }
 
     let compressed_size = std::fs::metadata(&output_path)
         .map(|m| m.len())
@@ -671,5 +985,292 @@ mod tests {
         assert!(sanitize_archive_base_name("trailing.").is_err());
         assert!(sanitize_archive_base_name("trailing .").is_err());
         assert_eq!(sanitize_archive_base_name("trailing ").unwrap(), "trailing");
+    }
+
+    #[test]
+    fn test_resolve_effective_encryption_fail_closed_matrix() {
+        // Explicit "none" NEVER encrypts even if a password is supplied
+        assert_eq!(
+            resolve_effective_encryption("zip", Some("Secret123"), Some("none")).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_effective_encryption("bay", Some("Secret123"), Some("NONE")).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_effective_encryption("tar", Some("   "), Some("none")).unwrap(),
+            None
+        );
+
+        // aes256 / aes-256 requires non-empty/non-whitespace password and rejects tar
+        assert!(resolve_effective_encryption("zip", None, Some("aes256")).is_err());
+        assert!(resolve_effective_encryption("zip", Some(""), Some("aes256")).is_err());
+        assert!(resolve_effective_encryption("zip", Some("   "), Some("aes-256")).is_err());
+        assert!(resolve_effective_encryption("bay", None, Some("aes256")).is_err());
+        assert!(resolve_effective_encryption("7z", Some("  "), Some("aes256")).is_err());
+        assert!(resolve_effective_encryption("tar", Some("Secret"), Some("aes256")).is_err());
+        assert_eq!(
+            resolve_effective_encryption("bay", Some(" Secret "), Some("aes256")).unwrap(),
+            Some("Secret")
+        );
+
+        // aes-128 is valid only for zip with non-empty password
+        assert_eq!(
+            resolve_effective_encryption("zip", Some("Secret"), Some("aes-128")).unwrap(),
+            Some("Secret")
+        );
+        assert!(resolve_effective_encryption("zip", Some("   "), Some("aes-128")).is_err());
+        assert!(resolve_effective_encryption("bay", Some("Secret"), Some("aes-128")).is_err());
+        assert!(resolve_effective_encryption("7z", Some("Secret"), Some("aes-128")).is_err());
+        assert!(resolve_effective_encryption("tar", Some("Secret"), Some("aes-128")).is_err());
+
+        // Unknown encryption modes fail closed
+        assert!(resolve_effective_encryption("zip", Some("Secret"), Some("zipcrypto")).is_err());
+
+        // Empty/whitespace encryption normalizes to None
+        assert_eq!(resolve_effective_encryption("zip", None, Some("   ")).unwrap(), None);
+        assert!(resolve_effective_encryption("zip", Some("   "), Some("")).is_err());
+        assert!(resolve_effective_encryption("bay", Some(""), None).is_err());
+        assert!(resolve_effective_encryption("tar", Some("Secret"), Some("")).is_err());
+        assert_eq!(
+            resolve_effective_encryption("7z", Some("Secret"), Some("")).unwrap(),
+            Some("Secret")
+        );
+    }
+
+    #[test]
+    fn test_compress_files_inner_and_engines_encryption_fail_closed() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_fail_closed_enc");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let src_file = base.join("sample.txt");
+        std::fs::write(&src_file, b"Sensitive test payload for Bayzip encryption matrix!").unwrap();
+        let src_str = src_file.to_string_lossy().to_string();
+
+        // 1. aes256 with None / "" / "   " must fail across bay, bayg, 7z, zip, tar
+        for fmt in [".bay", ".bayg", ".7z", ".zip", ".tar"] {
+            for bad_pwd in [None, Some(""), Some("   ")] {
+                let out_name = format!("fail_{}_{}", fmt.trim_start_matches('.'), bad_pwd.unwrap_or("none").len());
+                let payload = CompressPayload {
+                    files: vec![src_str.clone()],
+                    format: fmt.to_string(),
+                    algorithm: "default".to_string(),
+                    slider_value: 25,
+                    custom_name: Some(out_name.clone()),
+                    encryption: Some("aes256".to_string()),
+                    password: bad_pwd.map(str::to_string),
+                    output_dir: Some(base.to_string_lossy().to_string()),
+                    smart_bypass: Some(true),
+                    excluded_paths: None,
+                };
+                assert!(
+                    compress_files_inner(None, payload).is_err(),
+                    "Expected error for {} with bad password {:?}",
+                    fmt,
+                    bad_pwd
+                );
+                assert!(!base.join(format!("{}{}", out_name, fmt)).exists());
+            }
+        }
+
+        // 2. encryption = "none" with password must produce an UNENCRYPTED archive (!is_archive_encrypted)
+        for fmt in [".bay", ".7z", ".zip"] {
+            let out_name = format!("plain_{}", fmt.trim_start_matches('.'));
+            let payload = CompressPayload {
+                files: vec![src_str.clone()],
+                format: fmt.to_string(),
+                algorithm: "default".to_string(),
+                slider_value: 25,
+                custom_name: Some(out_name.clone()),
+                encryption: Some("none".to_string()),
+                password: Some("ShouldNotEncrypt123".to_string()),
+                output_dir: Some(base.to_string_lossy().to_string()),
+                smart_bypass: Some(true),
+                excluded_paths: None,
+            };
+            let resp = compress_files_inner(None, payload).unwrap();
+            let out_path = PathBuf::from(&resp.output_path);
+            assert!(out_path.exists());
+            assert!(
+                !crate::inspector::is_archive_encrypted(&out_path),
+                "Archive {} should NOT be encrypted when encryption=none",
+                out_path.display()
+            );
+        }
+
+        // 3. encryption = "aes256" with valid password must produce an ENCRYPTED archive
+        for fmt in [".bay", ".7z", ".zip"] {
+            let out_name = format!("enc_{}", fmt.trim_start_matches('.'));
+            let payload = CompressPayload {
+                files: vec![src_str.clone()],
+                format: fmt.to_string(),
+                algorithm: "default".to_string(),
+                slider_value: 25,
+                custom_name: Some(out_name.clone()),
+                encryption: Some("aes256".to_string()),
+                password: Some("StrongPass123!".to_string()),
+                output_dir: Some(base.to_string_lossy().to_string()),
+                smart_bypass: Some(true),
+                excluded_paths: None,
+            };
+            let resp = compress_files_inner(None, payload).unwrap();
+            let out_path = PathBuf::from(&resp.output_path);
+            assert!(out_path.exists());
+            assert!(
+                crate::inspector::is_archive_encrypted(&out_path),
+                "Archive {} MUST be encrypted when encryption=aes256",
+                out_path.display()
+            );
+        }
+
+        // 4. Direct engine defense-in-depth checks
+        let files_vec = vec![src_str];
+        assert!(bay::compress_bay_inner(
+            None,
+            &files_vec,
+            &base.join("direct_empty.bay"),
+            "Zstandard",
+            25,
+            Some("   "),
+            10,
+            None,
+        )
+        .is_err());
+        assert!(sevenz::compress_7z_inner(
+            None,
+            &files_vec,
+            &base.join("direct_empty.7z"),
+            "LZMA2",
+            25,
+            Some(""),
+            10,
+            None,
+        )
+        .is_err());
+        assert!(zip::compress_zip_inner(
+            None,
+            &files_vec,
+            &base.join("direct_missing.zip"),
+            "Deflate",
+            25,
+            None,
+            Some("aes256"),
+            10,
+            true,
+            None,
+        )
+        .is_err());
+        let zip_none_out = base.join("direct_none.zip");
+        zip::compress_zip_inner(
+            None,
+            &files_vec,
+            &zip_none_out,
+            "Deflate",
+            25,
+            Some("IgnoredPassword"),
+            Some("none"),
+            10,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(!crate::inspector::is_archive_encrypted(&zip_none_out));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_quick_compress_targets_collision_drive_root_and_missing_paths() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_quick_compress_targets");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Missing/invalid paths return Err without leaving 0-byte placeholder files
+        let missing = base.join("does_not_exist.txt");
+        let missing_str = missing.to_string_lossy().to_string();
+        assert!(quick_compress_targets_sync(None, "zip", &[&missing_str]).is_err());
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+
+        // 2. Drive-root normalization & Drive_<LETTER> stem calculation
+        assert_eq!(normalize_quick_target_path("D:"), "D:\\");
+        assert_eq!(normalize_quick_target_path("\"d:\""), "d:\\");
+        assert_eq!(normalize_quick_target_path("D:\\"), "D:\\");
+        let (dr_out, dr_stem) = compute_quick_compress_output_base(&[Path::new("D:\\")]);
+        assert_eq!(dr_out, PathBuf::from("D:\\"));
+        assert_eq!(dr_stem, "Drive_D");
+        assert_ne!(dr_stem, "extracted");
+
+        // 3. Existing <stem><ext> creates <stem> (1)<ext> and <stem> (2)<ext> without overwriting
+        let report = base.join("report.txt");
+        std::fs::write(&report, b"Quick compress target content").unwrap();
+        let report_str = report.to_string_lossy().to_string();
+
+        let r0 = quick_compress_targets_sync(None, "zip", &[&report_str]).unwrap();
+        let p0 = PathBuf::from(&r0.output_path);
+        assert_eq!(p0, base.join("report.zip"));
+        let sentinel = b"PRESERVED_SENTINEL_BYTES";
+        std::fs::write(&p0, sentinel).unwrap();
+
+        let r1 = quick_compress_targets_sync(None, "zip", &[&report_str]).unwrap();
+        let p1 = PathBuf::from(&r1.output_path);
+        assert_eq!(p1, base.join("report (1).zip"));
+        assert_eq!(std::fs::read(&p0).unwrap(), sentinel);
+
+        headless_quick_compress_targets("zip", &[&report_str]).unwrap();
+        let p2 = base.join("report (2).zip");
+        assert!(p2.exists());
+        assert_eq!(std::fs::read(&p0).unwrap(), sentinel);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_quick_compress_targets_resolves_relative_dot_paths_without_extracted_fallback() {
+        // Verbatim prefix stripping (disk & UNC)
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\D:\Work\sub")),
+            PathBuf::from(r"D:\Work\sub")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+
+        // "." and ".." resolve cleanly to canonical paths with real folder stems (never "extracted")
+        for dot_target in [".", ".."] {
+            let resolved = resolve_quick_target_path(dot_target).unwrap();
+            let (out_dir, stem) = compute_quick_compress_output_base(&[resolved.as_path()]);
+            assert_ne!(out_dir, Path::new(""));
+            assert_ne!(out_dir, Path::new("."));
+            assert_ne!(stem, "extracted");
+        }
+
+        // End-to-end quick_compress_targets_sync on relative path ending with "/.."
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_quick_compress_rel_dot");
+        let _ = std::fs::remove_dir_all(&base);
+        let folder = base.join("MyProject");
+        let sub = folder.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(folder.join("readme.txt"), b"hello relative path").unwrap();
+
+        let rel_target = r"target\test_quick_compress_rel_dot\MyProject\nested\..";
+        let resp = quick_compress_targets_sync(None, "zip", &[rel_target]).unwrap();
+        let out_path = PathBuf::from(&resp.output_path);
+        assert_eq!(out_path, base.join("MyProject.zip"));
+        assert!(out_path.exists());
+        assert!(!sub.join("extracted.zip").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

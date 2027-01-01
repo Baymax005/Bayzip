@@ -1,7 +1,7 @@
 # 🧪 Bayzip Automated Test Suite & Quality Report
 
 <p align="center">
-  <img src="https://img.shields.io/badge/tests-125%2F125%20passing-success?style=flat-square&logo=checkmarx&logoColor=white" alt="125/125 Automated Tests Passing" />
+  <img src="https://img.shields.io/badge/tests-160%2F160%20passing-success?style=flat-square&logo=checkmarx&logoColor=white" alt="160/160 Automated Tests Passing" />
   <img src="https://img.shields.io/badge/typecheck-0%20errors-0078D6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 0 Errors" />
   <img src="https://img.shields.io/badge/duration-9.01s-F59E0B?style=flat-square&logo=speedtest&logoColor=white" alt="Execution Time 9.01s" />
   <img src="https://img.shields.io/badge/coverage-100%25%20Passing-10B981?style=flat-square&logo=shield&logoColor=white" alt="100% Passing" />
@@ -24,7 +24,7 @@ Bayzip enforces strict automated regression and security testing across all cont
 
 ---
 
-## 📊 Automated Test Matrix (125 Unit Tests)
+## 📊 Automated Test Matrix (160 Automated Tests: 148 Unit + 12 P0 Integration Tests)
 
 | # | Test Module | Test Name | Purpose & Security Verification | Status |
 |---|---|---|---|:---:|
@@ -153,6 +153,41 @@ Bayzip enforces strict automated regression and security testing across all cont
 | 123 | `compressor::sevenz` | `test_select_7z_encoder_config_methods` | Verifies `.7z` algorithm selector maps `LZMA2`, `LZMA`, `BZip2`, and fallback values to distinct `EncoderMethod` configurations (`HIGH-14`). | `PASSED` |
 | 124 | `compressor::sevenz` | `test_7z_algorithm_roundtrip` | Verifies end-to-end `.7z` compress/decompress round-trip integrity across `LZMA2`, `LZMA`, and `BZip2` (`HIGH-14`). | `PASSED` |
 | 125 | `inspector::preview` | `test_svg_preview_returns_read_only_text` | Verifies `.svg` files containing `<script>` tags preview as read-only `text/plain` XML with a security warning instead of `data:image/svg+xml` (`MED-12`). | `PASSED` |
+| 126 | `compressor` | `test_resolve_effective_encryption_fail_closed_matrix` | Verifies `resolve_effective_encryption` rejects `aes256` without a non-whitespace password and ensures `none` never enables encryption (`R5`). | `PASSED` |
+| 127 | `compressor` | `test_compress_files_inner_and_engines_encryption_fail_closed` | Verifies `compress_files_inner` and all compression engines fail closed on inconsistent encryption/password combinations (`R5`). | `PASSED` |
+| 128 | `compressor` | `test_quick_compress_targets_collision_drive_root_and_missing_paths` | Verifies `--quick-compress` avoids silent overwrites via collision-checked naming, handles drive roots without `.`/`extracted.<ext>`, and reports missing inputs (`R3`). | `PASSED` |
+| 129 | `compressor` | `test_quick_compress_targets_resolves_relative_dot_paths_without_extracted_fallback` | Verifies relative `.` and `..` inputs canonicalize cleanly instead of falling back to `extracted.<ext>` (`R3`). | `PASSED` |
+| 130 | `extractor::io` | `test_ensure_dir_tracked_rejects_intermediate_junction_with_preexisting_nested_dir` | Verifies `DirectoryCache::ensure_dir_tracked` walks all uncached ancestors and rejects intermediate NTFS junctions even when nested target dirs exist (`R1`). | `PASSED` |
+| 131 | `extractor::io` | `test_make_unique_part_path_distinct_across_concurrent_calls` | Verifies PID/sequence-scoped `.baypart` temporary paths never collide across concurrent callers (`R3`). | `PASSED` |
+| 132 | `extractor` | `test_failed_extraction_preserves_preexisting_dir_and_cleans_newly_allocated_subfolder` | Verifies rollback cleanup leaves pre-existing directories untouched while removing newly allocated subfolders (`R3`). | `PASSED` |
+| 133 | `extractor::system_tar` | `test_system_tar_direct_mode_rejects_preexisting_target_and_ancestor_junctions` | Verifies direct (`!use_staging`) `tar.exe` mode checks pre-existing target paths and ancestors for reparse points before extraction (`R1`). | `PASSED` |
+| 134 | `extractor::system_tar` | `test_system_tar_unparseable_tvf_line_fails_closed_without_fallback` | Verifies unparseable `tar -tvf` lines fail closed without falling back to `-tf`/`-xvf` (`R1`). | `PASSED` |
+| 135 | `extractor::utils` | `test_allocate_unique_destination_dir_atomic_and_concurrent` | Verifies atomic race-safe destination subfolder allocation across concurrent threads (`R3`). | `PASSED` |
+| 136 | `inspector::format` | `test_check_rar4_encrypted_beyond_4kb_first_file` | Verifies sequential RAR4 encryption detection locates encrypted file headers beyond the first 4 KB (`R5`). | `PASSED` |
+| 137 | `inspector` | `test_encrypted_rar_rejected_immediately_across_inspect_preview_extract_test` | Verifies encrypted `.rar` archives fail immediately with an explicit unsupported error across inspect, preview, extract, and test flows (`R5`). | `PASSED` |
+| 138 | `inspector::zip` | `test_preview_aes256_entries_within_and_above_15mib_succeed` | Verifies authenticated AE-2 AES-256 `.zip` previews succeed both below and above the 15 MiB threshold after full EOF verification (`R4`). | `PASSED` |
+| 139 | `inspector::zip` | `test_preview_aes256_rejects_tampered_hmac_and_tampered_ciphertext_past_15mib` | Verifies tampered HMAC-SHA1-80 tags and ciphertext beyond 15 MiB are rejected before returning plaintext (`R4`). | `PASSED` |
+| 140 | `inspector::zip` | `test_preview_aes256_rejects_truncated_and_premature_eof_payload` | Verifies truncated and premature-EOF encrypted `.zip` entries fail authentication cleanly (`R4`). | `PASSED` |
+| 141 | `inspector::zip` | `test_preview_plaintext_zip_rejects_tampered_crc32` | Verifies plaintext `.zip` previews verify CRC-32 to EOF and reject tampered entries (`R4`). | `PASSED` |
+| 142 | `lib` | `test_parse_cli_args_quick_compress_and_drive_root_normalization` | Verifies `--quick-compress` CLI parsing and drive-root path normalization (`R3`). | `PASSED` |
+| 143 | `lib` | `test_pending_single_instance_state_queue_consume_and_close_handshake` | Verifies atomic single-instance pending queue enqueue, consume, and close handshake transitions (`R3`). | `PASSED` |
+| 144 | `lib` | `test_should_exit_on_window_destroyed_and_target_routing` | Verifies window-destroyed exit routing across main, mini-extract, and quick-compress windows (`R3`). | `PASSED` |
+| 145 | `registry` | `test_finalize_registration_pipeline_decouples_appx_failure` | Verifies loose `AppxManifest.xml` failure still runs `notify_shell_associations_changed`, `ie4uinit`, and stamp persistence (`R2`). | `PASSED` |
+| 146 | `registry` | `test_finalize_registration_pipeline_success_path` | Verifies clean completion of shell notifications and registration stamp persistence on Appx success (`R2`). | `PASSED` |
+| 147 | `registry` | `test_build_register_reg_content_includes_multiselect_player_everywhere` | Verifies generated `.reg` content includes `"MultiSelectModel"="Player"` across all registered verbs (`R3`). | `PASSED` |
+| 148 | `registry` | `test_acquire_named_sync_mutex_sequential_and_abandoned` | Verifies cross-process named kernel mutex serialization (`Local\Bayzip_RegistrySync_Mutex`) including abandoned mutex recovery (`R3`). | `PASSED` |
+| 149 | `p0_acceptance_tests` | `r1_directory_cache_and_zip_extract_reject_intermediate_ntfs_junction` | Integration test confirming `DirectoryCache` and ZIP extraction block intermediate NTFS junctions (`R1`). | `PASSED` |
+| 150 | `p0_acceptance_tests` | `r1_system_tar_direct_mode_rejects_junction_and_symlink_tar_fails_closed` | Integration test confirming direct `system_tar` blocks junctions and fails closed on symlinks/unparseable entries (`R1`). | `PASSED` |
+| 151 | `p0_acceptance_tests` | `r2_registration_pipeline_decouples_appx_failure_and_startup_stamp_skips_resync` | Integration test confirming Appx failure decoupling and startup stamp skip behavior (`R2`). | `PASSED` |
+| 152 | `p0_acceptance_tests` | `r3_registry_multiselect_and_named_mutex` | Integration test verifying `MultiSelectModel="Player"` and cross-process named mutex (`R3`). | `PASSED` |
+| 153 | `p0_acceptance_tests` | `r3_quick_compress_collision_checked_and_error_reporting_no_orphans` | Integration test verifying collision-checked quick-compress outputs, error reporting, and no orphan temp files (`R3`). | `PASSED` |
+| 154 | `p0_acceptance_tests` | `r3_cli_single_instance_queue_window_exit_and_concurrent_allocators` | Integration test verifying CLI routing, single-instance queue, window exit logic, and concurrent allocators (`R3`). | `PASSED` |
+| 155 | `p0_acceptance_tests` | `r4_preview_zip_authenticates_full_stream_past_15mib_and_rejects_tamper_truncation` | Integration test verifying authenticated ZIP preview past 15 MiB and rejection of tamper/truncation (`R4`). | `PASSED` |
+| 156 | `p0_acceptance_tests` | `r5_encrypted_rar4_and_rar5_rejected_across_all_entrypoints` | Integration test verifying encrypted RAR4/RAR5 rejection across inspect, preview, extract, and test (`R5`). | `PASSED` |
+| 157 | `p0_acceptance_tests` | `r5_compress_files_inner_fail_closed_encryption_ipc` | Integration test verifying fail-closed encryption IPC enforcement in `compress_files_inner` (`R5`). | `PASSED` |
+| 158 | `p0_acceptance_tests` | `r5_rar4_encrypted_file_past_4kb_offset_rejected_across_all_entrypoints` | Integration test verifying RAR4 files encrypted past the 4 KB header window are rejected everywhere (`R5`). | `PASSED` |
+| 159 | `p0_acceptance_tests` | `r3_pending_single_instance_atomic_queue_and_close_handshake` | Integration test verifying atomic pending single-instance queue and close handshake (`R3`). | `PASSED` |
+| 160 | `p0_acceptance_tests` | `r3_quick_compress_relative_dot_and_dotdot_resolution` | Integration test verifying relative `.` and `..` resolution in quick-compress without `extracted.<ext>` fallback (`R3`). | `PASSED` |
 
 ---
 
@@ -308,10 +343,11 @@ Exit code: 0
 
 You can reproduce and execute this exact test suite on any Windows system:
 
-### 1. Run Backend Unit Tests
+### 1. Run Backend Workspace Tests
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml --workspace --lib
+cargo test --manifest-path src-tauri/Cargo.toml --workspace
 ```
+Latest verified summary: **160 passed, 0 failed, 0 ignored** (`145` in `bayzip_lib`, `12` in `p0_acceptance_tests`, `3` in `bayzip_shell`).
 
 ### 2. Run Single Test Module (e.g. Cryptography or Security)
 ```bash

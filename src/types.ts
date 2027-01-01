@@ -74,7 +74,15 @@ export interface ArchiveInfo {
 }
 
 export interface StartupCommand {
-  action?: "compress" | "extract" | "extract-here" | "extract-to-folder" | "mini-extract" | null;
+  action?:
+    | "compress"
+    | "extract"
+    | "extract-here"
+    | "extract-to-folder"
+    | "mini-extract"
+    | "quick-compress"
+    | null;
+  format?: string | null;
   paths: string[];
 }
 

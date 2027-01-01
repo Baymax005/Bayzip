@@ -199,7 +199,7 @@ pub fn write_file_to_bay_archive<W: Write>(
     read_buf: &mut [u8],
     bytes_processed: &mut u64,
     total_original: u64,
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     last_emit: &mut Instant,
     toc_entries: &mut Vec<ArchiveEntryItem>,
 ) -> Result<(), String> {
@@ -244,19 +244,21 @@ pub fn write_file_to_bay_archive<W: Write>(
                 encoder.write_all(&read_buf[..n]).map_err(|e| e.to_string())?;
                 written_bytes += n as u64;
                 *bytes_processed += n as u64;
-                if last_emit.elapsed().as_millis() >= 50 {
-                    *last_emit = Instant::now();
-                    let pct = if total_original > 0 {
-                        ((*bytes_processed as f64 / total_original as f64) * 100.0).min(99.0)
-                    } else {
-                        50.0
-                    };
-                    let _ = app.emit("compress_progress", CompressProgress {
-                        percent: pct,
-                        current_file: rel_name.to_string(),
-                        bytes_processed: *bytes_processed,
-                        total_bytes: total_original,
-                    });
+                if let Some(app_handle) = app {
+                    if last_emit.elapsed().as_millis() >= 50 {
+                        *last_emit = Instant::now();
+                        let pct = if total_original > 0 {
+                            ((*bytes_processed as f64 / total_original as f64) * 100.0).min(99.0)
+                        } else {
+                            50.0
+                        };
+                        let _ = app_handle.emit("compress_progress", CompressProgress {
+                            percent: pct,
+                            current_file: rel_name.to_string(),
+                            bytes_processed: *bytes_processed,
+                            total_bytes: total_original,
+                        });
+                    }
                 }
             }
             Err(e) => return Err(format!("Failed reading '{}': {}", rel_name, e)),
@@ -277,19 +279,21 @@ pub fn write_file_to_bay_archive<W: Write>(
     }
 
     // Throttle final file progress emission to avoid flooding IPC during small-file archiving
-    if last_emit.elapsed().as_millis() >= 50 {
-        *last_emit = Instant::now();
-        let pct = if total_original > 0 {
-            ((*bytes_processed as f64 / total_original as f64) * 100.0).min(99.0)
-        } else {
-            50.0
-        };
-        let _ = app.emit("compress_progress", CompressProgress {
-            percent: pct,
-            current_file: rel_name.to_string(),
-            bytes_processed: *bytes_processed,
-            total_bytes: total_original,
-        });
+    if let Some(app_handle) = app {
+        if last_emit.elapsed().as_millis() >= 50 {
+            *last_emit = Instant::now();
+            let pct = if total_original > 0 {
+                ((*bytes_processed as f64 / total_original as f64) * 100.0).min(99.0)
+            } else {
+                50.0
+            };
+            let _ = app_handle.emit("compress_progress", CompressProgress {
+                percent: pct,
+                current_file: rel_name.to_string(),
+                bytes_processed: *bytes_processed,
+                total_bytes: total_original,
+            });
+        }
     }
 
     Ok(())
@@ -303,7 +307,7 @@ pub fn write_dir_to_bay_archive<W: Write>(
     read_buf: &mut [u8],
     bytes_processed: &mut u64,
     total_original: u64,
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     depth: usize,
     last_emit: &mut Instant,
     toc_entries: &mut Vec<ArchiveEntryItem>,
@@ -376,7 +380,7 @@ fn write_bay_items<W: Write>(
     read_buf: &mut [u8],
     bytes_processed: &mut u64,
     total_original: u64,
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     last_emit: &mut Instant,
     toc_entries: &mut Vec<ArchiveEntryItem>,
     excluded: Option<&std::collections::HashSet<String>>,
@@ -523,6 +527,29 @@ pub fn compress_bay(
     total_original: u64,
     excluded: Option<&std::collections::HashSet<String>>,
 ) -> Result<(), String> {
+    compress_bay_inner(
+        Some(app),
+        files,
+        output_path,
+        algorithm,
+        slider_value,
+        password,
+        total_original,
+        excluded,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_bay_inner(
+    app: Option<&AppHandle>,
+    files: &[String],
+    output_path: &Path,
+    algorithm: &str,
+    slider_value: i32,
+    password: Option<&str>,
+    total_original: u64,
+    excluded: Option<&std::collections::HashSet<String>>,
+) -> Result<(), String> {
     if is_compression_cancelled() {
         return Err("Compression cancelled by user".to_string());
     }
@@ -531,7 +558,16 @@ pub fn compress_bay(
         return Err("No files provided for compression".to_string());
     }
 
-    let pwd_trimmed = password.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let pwd_trimmed = match password {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("Password cannot be empty or whitespace.".to_string());
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     let temp_final = make_unique_temp_path(output_path, "archive.bay");
     let artifact_filter = OutputArtifactFilter::new(Some(output_path), Some(&temp_final));
@@ -609,12 +645,14 @@ pub fn compress_bay(
                 return Err("Compression cancelled by user".to_string());
             }
             encoder.write_all(&[0u8]).map_err(|e| format!("EOF marker write error: {}", e))?;
-            let _ = app.emit("compress_progress", CompressProgress {
-                percent: 99.0,
-                current_file: "Finalizing archive...".to_string(),
-                bytes_processed,
-                total_bytes: total_original,
-            });
+            if let Some(app_handle) = app {
+                let _ = app_handle.emit("compress_progress", CompressProgress {
+                    percent: 99.0,
+                    current_file: "Finalizing archive...".to_string(),
+                    bytes_processed,
+                    total_bytes: total_original,
+                });
+            }
             encoder.flush().map_err(|e| format!("Brotli flush error: {}", e))?;
             let tracked_out = encoder.into_inner();
             let finished_writer = tracked_out.into_inner()
@@ -643,12 +681,14 @@ pub fn compress_bay(
                 return Err("Compression cancelled by user".to_string());
             }
             encoder.write_all(&[0u8]).map_err(|e| format!("EOF marker write error: {}", e))?;
-            let _ = app.emit("compress_progress", CompressProgress {
-                percent: 99.0,
-                current_file: "Finalizing archive...".to_string(),
-                bytes_processed,
-                total_bytes: total_original,
-            });
+            if let Some(app_handle) = app {
+                let _ = app_handle.emit("compress_progress", CompressProgress {
+                    percent: 99.0,
+                    current_file: "Finalizing archive...".to_string(),
+                    bytes_processed,
+                    total_bytes: total_original,
+                });
+            }
             let finished_writer = encoder.finish().map_err(|e| format!("LZ4 finalize error: {}", e))?;
             let (mut file_writer, toc_ctx) = finished_writer.finish().map_err(|e| format!("LZ4 finalize error: {}", e))?;
             write_bay_toc_trailer(&mut file_writer, &toc_entries, toc_ctx.as_ref())
@@ -694,12 +734,14 @@ pub fn compress_bay(
                     return Err("Compression cancelled by user".to_string());
                 }
                 encoder.write_all(&[0u8]).map_err(|e| format!("EOF marker write error: {}", e))?;
-                let _ = app.emit("compress_progress", CompressProgress {
-                    percent: 99.0,
-                    current_file: "Finalizing archive...".to_string(),
-                    bytes_processed,
-                    total_bytes: total_original,
-                });
+                if let Some(app_handle) = app {
+                    let _ = app_handle.emit("compress_progress", CompressProgress {
+                        percent: 99.0,
+                        current_file: "Finalizing archive...".to_string(),
+                        bytes_processed,
+                        total_bytes: total_original,
+                    });
+                }
                 let finished_writer = encoder.finish().map_err(|e| format!("Failed to finalize compression: {}", e))?;
                 let (mut file_writer, toc_ctx) = finished_writer.finish().map_err(|e| format!("Failed to finalize output stream: {}", e))?;
                 write_bay_toc_trailer(&mut file_writer, &toc_entries, toc_ctx.as_ref())
@@ -727,12 +769,14 @@ pub fn compress_bay(
                     return Err("Compression cancelled by user".to_string());
                 }
                 encoder.write_all(&[0u8]).map_err(|e| format!("EOF marker write error: {}", e))?;
-                let _ = app.emit("compress_progress", CompressProgress {
-                    percent: 99.0,
-                    current_file: "Finalizing archive...".to_string(),
-                    bytes_processed,
-                    total_bytes: total_original,
-                });
+                if let Some(app_handle) = app {
+                    let _ = app_handle.emit("compress_progress", CompressProgress {
+                        percent: 99.0,
+                        current_file: "Finalizing archive...".to_string(),
+                        bytes_processed,
+                        total_bytes: total_original,
+                    });
+                }
                 let finished_writer = encoder.finish().map_err(|e| format!("Failed to finalize compression: {}", e))?;
                 let (mut file_writer, toc_ctx) = finished_writer.finish().map_err(|e| format!("Failed to finalize output stream: {}", e))?;
                 write_bay_toc_trailer(&mut file_writer, &toc_entries, toc_ctx.as_ref())

@@ -13,20 +13,6 @@ fn main() {
     let args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    if args.len() >= 4 && args[1] == "--quick-compress" {
-        let format = &args[2];
-        let raw_targets: Vec<&str> = args[3..].iter().map(|s| s.trim_matches('\"')).collect();
-        let targets = strip_leading_end_of_options(&raw_targets);
-        if targets.is_empty() {
-            eprintln!("Bayzip error: No target paths provided for --quick-compress");
-            std::process::exit(1);
-        }
-        if let Err(e) = bayzip_lib::headless_quick_compress_targets(format, targets) {
-            eprintln!("Bayzip error: {}", e);
-            std::process::exit(1);
-        }
-        return;
-    }
     if args.len() >= 3 && args[1] == "--headless-extract-here" {
         let raw_targets: Vec<&str> = args[2..].iter().map(|s| s.trim_matches('\"')).collect();
         let targets = strip_leading_end_of_options(&raw_targets);

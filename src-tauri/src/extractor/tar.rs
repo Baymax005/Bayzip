@@ -11,6 +11,7 @@ use crate::inspector::{
 };
 use super::io::{
     create_output_file_fast,
+    make_unique_part_path,
     open_sequential_read,
     AsyncFileWriterPool,
     DirectoryCache,
@@ -289,9 +290,7 @@ pub(crate) fn extract_tar_entries<R: Read>(
                 }
 
                 let target_write_path: PathBuf = if effective_existed {
-                    let mut p = out_path.as_os_str().to_os_string();
-                    p.push(".baypart");
-                    PathBuf::from(p)
+                    make_unique_part_path(&out_path)
                 } else {
                     out_path.clone()
                 };

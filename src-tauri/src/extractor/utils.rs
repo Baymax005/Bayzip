@@ -51,6 +51,60 @@ pub fn strip_root_component<'a>(path: &'a Path, root_name: &str) -> Option<&'a P
     None
 }
 
+pub fn allocate_unique_destination_dir(target_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = target_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("Failed to create destination parent {:?}: {}", parent, e)
+            })?;
+        }
+    }
+
+    match std::fs::create_dir(target_dir) {
+        Ok(()) => return Ok(target_dir.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(format!(
+                "Failed to create destination directory {:?}: {}",
+                target_dir, e
+            ));
+        }
+    }
+
+    let Some(name) = target_dir.file_name().and_then(|s| s.to_str()) else {
+        return Err(format!(
+            "Failed to allocate unique destination directory for {:?}",
+            target_dir
+        ));
+    };
+    let parent = target_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = base_folder_stem(name);
+    let mut counter = 1usize;
+    loop {
+        let candidate = parent.join(format!("{} ({})", stem, counter));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                counter = counter.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "Exhausted unique destination folder names under {:?}",
+                        parent
+                    )
+                })?;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create destination directory {:?}: {}",
+                    candidate, e
+                ));
+            }
+        }
+    }
+}
+
 pub fn resolve_unique_folder_name(target_dir: &Path) -> PathBuf {
     let Some(name) = target_dir.file_name().and_then(|s| s.to_str()) else {
         return target_dir.to_path_buf();
@@ -105,6 +159,9 @@ pub fn should_abort_fallback(err: &str) -> bool {
         || lower.contains("canceled")
         || lower.contains("password")
         || lower.contains("decrypt")
+        || lower.contains("security violation")
+        || lower.contains("unsupported archive feature")
+        || lower.contains("encrypted rar")
 }
 
 #[cfg(test)]
@@ -138,6 +195,59 @@ mod tests {
         assert!(should_abort_fallback("Operation canceled"));
         assert!(should_abort_fallback("Incorrect password: Could not decrypt file"));
         assert!(should_abort_fallback("Failed to decrypt 7z header"));
+        assert!(should_abort_fallback("Security violation: symlink escape"));
+        assert!(should_abort_fallback(
+            "Unsupported archive feature: Encrypted RAR (.rar) archives cannot be decrypted or opened by Bayzip."
+        ));
+        assert!(should_abort_fallback("Cannot extract encrypted rar payload"));
         assert!(!should_abort_fallback("Invalid zip archive header"));
+    }
+
+    #[test]
+    fn test_allocate_unique_destination_dir_atomic_and_concurrent() {
+        let base = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join("test_alloc_unique_dest");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let target = base.join("Archive");
+        let d0 = allocate_unique_destination_dir(&target).unwrap();
+        assert_eq!(d0, target);
+        assert!(d0.is_dir());
+
+        let d1 = allocate_unique_destination_dir(&target).unwrap();
+        assert_eq!(d1, base.join("Archive (1)"));
+        assert!(d1.is_dir());
+
+        // Passing "Archive (1)" strips suffix and allocates "Archive (2)"
+        let d2 = allocate_unique_destination_dir(&d1).unwrap();
+        assert_eq!(d2, base.join("Archive (2)"));
+        assert!(d2.is_dir());
+
+        // Concurrent race: 8 threads allocate simultaneously against the same target
+        let race_target = base.join("RaceFolder");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let t = race_target.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    allocate_unique_destination_dir(&t).unwrap()
+                })
+            })
+            .collect();
+
+        let mut allocated = std::collections::HashSet::new();
+        for h in handles {
+            let dir = h.join().unwrap();
+            assert!(dir.is_dir());
+            assert!(allocated.insert(dir), "Collision in concurrent destination allocation");
+        }
+        assert_eq!(allocated.len(), 8);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

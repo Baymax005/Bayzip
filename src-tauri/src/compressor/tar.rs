@@ -18,6 +18,16 @@ pub fn compress_tar(
     total_original: u64,
     excluded: Option<&std::collections::HashSet<String>>,
 ) -> Result<(), String> {
+    compress_tar_inner(Some(app), files, output_path, total_original, excluded)
+}
+
+pub(crate) fn compress_tar_inner(
+    app: Option<&AppHandle>,
+    files: &[String],
+    output_path: &Path,
+    total_original: u64,
+    excluded: Option<&std::collections::HashSet<String>>,
+) -> Result<(), String> {
     if is_compression_cancelled() {
         return Err("Compression cancelled by user".to_string());
     }
@@ -42,7 +52,7 @@ pub fn compress_tar(
             builder: &mut ::tar::Builder<W>,
             bytes_processed: &mut u64,
             total_original: u64,
-            app: &AppHandle,
+            app: Option<&AppHandle>,
             last_emit: &mut Instant,
             depth: usize,
             excluded: Option<&std::collections::HashSet<String>>,

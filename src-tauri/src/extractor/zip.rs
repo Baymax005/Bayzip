@@ -24,6 +24,7 @@ use crate::inspector::{
 use super::{current_extraction_token, is_extraction_cancelled};
 use super::io::{
     create_output_file_fast,
+    make_unique_part_path,
     open_random_read,
     open_sequential_read,
     write_file_payload,
@@ -243,9 +244,7 @@ fn extract_single_zip_entry<R: Read + Seek>(
         }
 
         let target_write_path: PathBuf = if item.file_existed {
-            let mut p = item.outpath.as_os_str().to_os_string();
-            p.push(".baypart");
-            PathBuf::from(p)
+            make_unique_part_path(&item.outpath)
         } else {
             item.outpath.clone()
         };
@@ -392,7 +391,11 @@ fn compute_zip_root_strip<R: Read + Seek>(
     let mut candidate_root: Option<String> = None;
     let mut is_single = true;
 
-    for name in archive.file_names() {
+    for name_res in archive.file_names() {
+        let Ok(name) = name_res else {
+            is_single = false;
+            break;
+        };
         let clean = name
             .trim()
             .trim_start_matches(['/', '\\'])
@@ -500,13 +503,14 @@ pub(crate) fn extract_zip_archive_with_workers(
             }
 
             let raw_name = match archive.name_for_index(i) {
-                Some(n) => n,
+                Some(Ok(n)) => n,
+                Some(Err(e)) => return Err(format!("Invalid zip entry name at index {}: {}", i, e)),
                 None => continue,
             };
-            if is_path_excluded(raw_name, excluded) {
+            if is_path_excluded(&raw_name, excluded) {
                 continue;
             }
-            let safe_path = match sanitize_archive_path(raw_name) {
+            let safe_path = match sanitize_archive_path(&raw_name) {
                 Some(p) => p,
                 None => continue,
             };

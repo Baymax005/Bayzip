@@ -554,7 +554,16 @@ pub fn test_zip_archive(
             },
         };
 
-        let file_name = file.name().to_string();
+        let file_name = match file.name() {
+            Ok(name) => name.into_owned(),
+            Err(e) => {
+                errors.push(TestArchiveErrorItem {
+                    file_name: format!("Entry #{}", i),
+                    error: format!("Invalid entry name: {}", e),
+                });
+                continue;
+            }
+        };
         if file.is_dir() {
             continue;
         }
@@ -913,6 +922,14 @@ pub fn test_archive_sync(
     archive_path: String,
     password: Option<String>,
 ) -> Result<TestArchiveResponse, String> {
+    test_archive_inner(Some(&app), archive_path, password)
+}
+
+pub fn test_archive_inner(
+    app: Option<&AppHandle>,
+    archive_path: String,
+    password: Option<String>,
+) -> Result<TestArchiveResponse, String> {
     let _task_guard = TestTaskGuard::new();
     reset_test_cancel_flag();
     let _priority_guard = ScopedPriorityGuard::new();
@@ -923,68 +940,86 @@ pub fn test_archive_sync(
     }
 
     let start_time = Instant::now();
+    if crate::inspector::is_rar_archive(path) && crate::inspector::is_archive_encrypted(path) {
+        let err = crate::inspector::UNSUPPORTED_ENCRYPTED_RAR_MSG.to_string();
+        let elapsed_ms = start_time.elapsed().as_millis() as u64;
+        return Ok(TestArchiveResponse {
+            success: false,
+            is_ok: false,
+            total_files: 0,
+            tested_files: 0,
+            total_bytes: 0,
+            errors: vec![TestArchiveErrorItem {
+                file_name: archive_path,
+                error: err.clone(),
+            }],
+            elapsed_ms,
+            error: Some(err),
+        });
+    }
+
     let format = detect_archive_type(path);
     let pwd_opt = password.as_deref().map(|p| p.trim()).filter(|p| !p.is_empty());
 
     let test_result = match format {
-        ArchiveFormat::Bay => test_bay_archive(path, pwd_opt, Some(&app)),
-        ArchiveFormat::Zip => test_zip_archive(path, pwd_opt, Some(&app))
+        ArchiveFormat::Bay => test_bay_archive(path, pwd_opt, app),
+        ArchiveFormat::Zip => test_zip_archive(path, pwd_opt, app)
             .or_else(|e| {
                 if should_abort_test_fallback(&e) {
                     return Err(e);
                 }
-                test_bay_archive(path, pwd_opt, Some(&app))
+                test_bay_archive(path, pwd_opt, app)
                     .or_else(|e2| {
                         if should_abort_test_fallback(&e2) {
                             return Err(e2);
                         }
-                        test_with_system_tar(path, Some(&app))
+                        test_with_system_tar(path, app)
                     })
             }),
-        ArchiveFormat::SevenZip => test_7z_archive(path, pwd_opt, Some(&app))
+        ArchiveFormat::SevenZip => test_7z_archive(path, pwd_opt, app)
             .or_else(|e| {
                 if should_abort_test_fallback(&e) {
                     return Err(e);
                 }
-                test_with_system_tar(path, Some(&app))
+                test_with_system_tar(path, app)
             }),
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::Bzip2 | ArchiveFormat::Xz | ArchiveFormat::Zstd => {
-            test_tar_archive(path, Some(&app))
+            test_tar_archive(path, app)
                 .or_else(|e| {
                     if should_abort_test_fallback(&e) {
                         return Err(e);
                     }
-                    test_with_system_tar(path, Some(&app))
+                    test_with_system_tar(path, app)
                 })
         }
         ArchiveFormat::Rar | ArchiveFormat::Iso | ArchiveFormat::Cab => {
-            test_with_system_tar(path, Some(&app))
+            test_with_system_tar(path, app)
         }
         ArchiveFormat::Unknown => {
-            test_zip_archive(path, pwd_opt, Some(&app))
+            test_zip_archive(path, pwd_opt, app)
                 .or_else(|e| {
                     if should_abort_test_fallback(&e) {
                         return Err(e);
                     }
-                    test_7z_archive(path, pwd_opt, Some(&app))
+                    test_7z_archive(path, pwd_opt, app)
                 })
                 .or_else(|e| {
                     if should_abort_test_fallback(&e) {
                         return Err(e);
                     }
-                    test_bay_archive(path, pwd_opt, Some(&app))
+                    test_bay_archive(path, pwd_opt, app)
                 })
                 .or_else(|e| {
                     if should_abort_test_fallback(&e) {
                         return Err(e);
                     }
-                    test_with_system_tar(path, Some(&app))
+                    test_with_system_tar(path, app)
                 })
                 .or_else(|e| {
                     if should_abort_test_fallback(&e) {
                         return Err(e);
                     }
-                    test_tar_archive(path, Some(&app))
+                    test_tar_archive(path, app)
                 })
         }
     };
@@ -994,16 +1029,18 @@ pub fn test_archive_sync(
     match test_result {
         Ok((tested_files, total_bytes, errors)) => {
             let is_ok = errors.is_empty();
-            let _ = app.emit("test_progress", TestArchiveProgress {
-                percent: 100.0,
-                current_file: if is_ok {
-                    "Verification complete: 100% OK".to_string()
-                } else {
-                    format!("Verification finished with {} error(s)", errors.len())
-                },
-                bytes_tested: total_bytes,
-                total_bytes,
-            });
+            if let Some(app_handle) = app {
+                let _ = app_handle.emit("test_progress", TestArchiveProgress {
+                    percent: 100.0,
+                    current_file: if is_ok {
+                        "Verification complete: 100% OK".to_string()
+                    } else {
+                        format!("Verification finished with {} error(s)", errors.len())
+                    },
+                    bytes_tested: total_bytes,
+                    total_bytes,
+                });
+            }
 
             Ok(TestArchiveResponse {
                 success: true,

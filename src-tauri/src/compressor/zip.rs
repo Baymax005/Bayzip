@@ -29,9 +29,38 @@ pub fn compress_zip(
     smart_bypass: bool,
     excluded: Option<&std::collections::HashSet<String>>,
 ) -> Result<(), String> {
+    compress_zip_inner(
+        Some(app),
+        files,
+        output_path,
+        algorithm,
+        slider_value,
+        password,
+        encryption,
+        total_original,
+        smart_bypass,
+        excluded,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_zip_inner(
+    app: Option<&AppHandle>,
+    files: &[String],
+    output_path: &Path,
+    algorithm: &str,
+    slider_value: i32,
+    password: Option<&str>,
+    encryption: Option<&str>,
+    total_original: u64,
+    smart_bypass: bool,
+    excluded: Option<&std::collections::HashSet<String>>,
+) -> Result<(), String> {
     if is_compression_cancelled() {
         return Err("Compression cancelled by user".to_string());
     }
+
+    let has_pwd = super::resolve_effective_encryption("zip", password, encryption)?;
 
     if let Some(parent) = output_path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -61,8 +90,7 @@ pub fn compress_zip(
     let mut bytes_processed: u64 = 0;
     let mut last_emit = Instant::now();
 
-    let has_pwd = password.map(|p| p.trim()).filter(|p| !p.is_empty());
-    let aes_mode = match encryption {
+    let aes_mode = match encryption.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("aes-128") => AesMode::Aes128,
         _ => AesMode::Aes256,
     };
@@ -135,19 +163,21 @@ pub fn compress_zip(
                         writer.write_all(&read_buf[..n])
                             .map_err(|e| format!("Zip write error: {}", e))?;
                         bytes_processed += n as u64;
-                        if last_emit.elapsed().as_millis() >= 50 {
-                            last_emit = Instant::now();
-                            let pct = if total_original > 0 {
-                                ((bytes_processed as f64 / total_original as f64) * 100.0).min(99.0)
-                            } else {
-                                50.0
-                            };
-                            let _ = app.emit("compress_progress", CompressProgress {
-                                percent: pct,
-                                current_file: file_name.clone(),
-                                bytes_processed,
-                                total_bytes: total_original,
-                            });
+                        if let Some(app_handle) = app {
+                            if last_emit.elapsed().as_millis() >= 50 {
+                                last_emit = Instant::now();
+                                let pct = if total_original > 0 {
+                                    ((bytes_processed as f64 / total_original as f64) * 100.0).min(99.0)
+                                } else {
+                                    50.0
+                                };
+                                let _ = app_handle.emit("compress_progress", CompressProgress {
+                                    percent: pct,
+                                    current_file: file_name.clone(),
+                                    bytes_processed,
+                                    total_bytes: total_original,
+                                });
+                            }
                         }
                     }
                     Err(e) => return Err(format!("File read error: {}", e)),
@@ -180,7 +210,7 @@ pub fn compress_zip(
                 aes_mode: AesMode,
                 bytes_processed: &mut u64,
                 total_original: u64,
-                app: &AppHandle,
+                app: Option<&AppHandle>,
                 last_emit: &mut Instant,
                 depth: usize,
                 smart_bypass: bool,
@@ -261,19 +291,21 @@ pub fn compress_zip(
                                             writer.write_all(&read_buf[..n])
                                                 .map_err(|e| format!("Zip write error: {}", e))?;
                                             *bytes_processed += n as u64;
-                                            if last_emit.elapsed().as_millis() >= 50 {
-                                                *last_emit = Instant::now();
-                                                let pct = if total_original > 0 {
-                                                    ((*bytes_processed as f64 / total_original as f64) * 100.0).min(99.0)
-                                                } else {
-                                                    50.0
-                                                };
-                                                let _ = app.emit("compress_progress", CompressProgress {
-                                                    percent: pct,
-                                                    current_file: rel_str.clone(),
-                                                    bytes_processed: *bytes_processed,
-                                                    total_bytes: total_original,
-                                                });
+                                            if let Some(app_handle) = app {
+                                                if last_emit.elapsed().as_millis() >= 50 {
+                                                    *last_emit = Instant::now();
+                                                    let pct = if total_original > 0 {
+                                                        ((*bytes_processed as f64 / total_original as f64) * 100.0).min(99.0)
+                                                    } else {
+                                                        50.0
+                                                    };
+                                                    let _ = app_handle.emit("compress_progress", CompressProgress {
+                                                        percent: pct,
+                                                        current_file: rel_str.clone(),
+                                                        bytes_processed: *bytes_processed,
+                                                        total_bytes: total_original,
+                                                    });
+                                                }
                                             }
                                         }
                                         Err(e) => return Err(format!("File read error: {}", e)),
